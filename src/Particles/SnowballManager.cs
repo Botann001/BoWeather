@@ -586,10 +586,28 @@ namespace BoWeather.Particles
                     b.Y += b.Vy;
                     b.Vx *= 0.98f;
 
+                    // Bounce back from left/right screen edges so thrown snowballs stay in bounds
+                    if (screenWidth > 0)
+                    {
+                        float minX = b.BaseRadius;
+                        float maxX = Math.Max(minX, screenWidth - b.BaseRadius);
+                        if (b.X < minX)
+                        {
+                            b.X = minX;
+                            if (b.Vx < 0f) b.Vx = -b.Vx * 0.6f;
+                        }
+                        else if (b.X > maxX)
+                        {
+                            b.X = maxX;
+                            if (b.Vx > 0f) b.Vx = -b.Vx * 0.6f;
+                        }
+                    }
+
                     float currentSpeed = (float)Math.Sqrt(b.Vx * b.Vx + b.Vy * b.Vy);
 
                     // 0. Collision with Snowman! (Throwing a snowball at a snowman shatters both in a burst of snow)
                     Snowball hitSnowman = null;
+                    int hitIdx = -1;
                     for (int j = 0; j < _snowballs.Count; j++)
                     {
                         if (j == i) continue;
@@ -608,6 +626,7 @@ namespace BoWeather.Particles
                             if (hitBox.Contains(p1) || hitBox.Contains(p2) || hitBox.Contains(p3))
                             {
                                 hitSnowman = target;
+                                hitIdx = j;
                                 break;
                             }
                         }
@@ -631,7 +650,9 @@ namespace BoWeather.Particles
                         }
 
                         if (_snowballs.Count == 0) break;
-                        if (i >= _snowballs.Count) i = _snowballs.Count;
+                        // Removing hitIdx < i shifts remaining lower elements down by 1 extra slot
+                        if (hitIdx >= 0 && hitIdx < i) i--;
+                        if (i > _snowballs.Count) i = _snowballs.Count;
                         continue;
                     }
 
@@ -791,19 +812,21 @@ namespace BoWeather.Particles
                 int alpha = Math.Max(0, Math.Min(255, (int)(d.Alpha * 255f)));
                 if (alpha <= 2) continue;
 
-                if (d.Kind == DebrisKind.SnowChunk)
+                if (d.Kind == DebrisKind.SnowChunk && d.Radius > 0.5f)
                 {
                     RectangleF cRect = new RectangleF(d.X - d.Radius, d.Y - d.Radius, d.Radius * 2f, d.Radius * 2f);
-                    using (GraphicsPath cp = new GraphicsPath())
+                    using (LinearGradientBrush lgb = new LinearGradientBrush(
+                        cRect,
+                        Color.FromArgb(alpha, 255, 255, 255),
+                        Color.FromArgb(alpha, 210, 226, 245),
+                        LinearGradientMode.ForwardDiagonal))
                     {
-                        cp.AddEllipse(cRect);
-                        using (PathGradientBrush pgb = new PathGradientBrush(cp))
-                        {
-                            pgb.CenterPoint = new PointF(d.X - d.Radius * 0.35f, d.Y - d.Radius * 0.35f);
-                            pgb.CenterColor = Color.FromArgb(alpha, 255, 255, 255);
-                            pgb.SurroundColors = new Color[] { Color.FromArgb(alpha, 210, 226, 245) };
-                            g.FillPath(pgb, cp);
-                        }
+                        g.FillEllipse(lgb, cRect);
+                    }
+                    float hlSize = d.Radius * 0.65f;
+                    using (SolidBrush hl = new SolidBrush(Color.FromArgb(alpha, 255, 255, 255)))
+                    {
+                        g.FillEllipse(hl, d.X - d.Radius * 0.5f, d.Y - d.Radius * 0.5f, hlSize, hlSize);
                     }
                 }
                 else if (d.Kind == DebrisKind.CarrotNose)

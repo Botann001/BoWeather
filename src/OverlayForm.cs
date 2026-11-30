@@ -6,6 +6,7 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using BoWeather.Particles;
 
 namespace BoWeather
@@ -220,11 +221,13 @@ namespace BoWeather
             int vw = scrBounds.Width;
             int vh = scrBounds.Height;
 
-            _windowManager = new WindowManager(this.Handle, vw, vh);
+            _windowManager = new WindowManager(this.Handle, vw, vh, scrBounds.Left, scrBounds.Top);
             _particleSystem = new ParticleSystem(vw, vh);
 
             _taskbarTop = GetTaskbarTop();
             _particleSystem.TaskbarTop = _taskbarTop;
+
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
             try
             {
@@ -282,8 +285,36 @@ namespace BoWeather
                 }
                 if (_windowManager != null)
                 {
-                    _windowManager.SetDimensions(Bounds.Width, Bounds.Height);
+                    _windowManager.SetDimensions(Bounds.Width, Bounds.Height, Bounds.Left, Bounds.Top);
                 }
+            }
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((Action)SyncDisplayBounds); } catch { }
+                return;
+            }
+            SyncDisplayBounds();
+        }
+
+        private void SyncDisplayBounds()
+        {
+            if (IsDisposed) return;
+            Screen primary = Screen.PrimaryScreen;
+            Rectangle scrBounds = (primary != null) ? primary.Bounds : new Rectangle(0, 0, 1920, 1080);
+            Bounds = scrBounds;
+            _taskbarTop = GetTaskbarTop();
+            if (_particleSystem != null)
+            {
+                _particleSystem.TaskbarTop = _taskbarTop;
+            }
+            if (_windowManager != null)
+            {
+                _windowManager.SetDimensions(scrBounds.Width, scrBounds.Height, scrBounds.Left, scrBounds.Top);
             }
         }
 
@@ -475,8 +506,9 @@ namespace BoWeather
                     int msg = wParam.ToInt32();
                     MSLLHOOKSTRUCT hook = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
 
-                    // Multi-monitor fast-path: if cursor is on secondary monitor, pass through immediately!
-                    if (!Bounds.Contains(hook.pt.x, hook.pt.y))
+                    // Multi-monitor fast-path: if cursor is on secondary monitor and no drag/interaction
+                    // is currently active, pass through immediately.
+                    if (!Bounds.Contains(hook.pt.x, hook.pt.y) && !_isHookInteracting && !_isChristmasInteracting && !_isRightClickInteracting)
                     {
                         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                     }
@@ -749,6 +781,7 @@ namespace BoWeather
         {
             if (disposing)
             {
+                try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
                 if (_mouseHook != IntPtr.Zero)
                 {
                     UnhookWindowsHookEx(_mouseHook);

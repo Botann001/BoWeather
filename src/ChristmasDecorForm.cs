@@ -67,6 +67,8 @@ namespace BoWeather
             Color.FromArgb(239, 68, 68)
         };
 
+        public const int MAX_DECORATIONS = 30;
+
         // Footer
         private Rectangle _footerRect;
         private Rectangle _behindToggleRect;
@@ -131,7 +133,9 @@ namespace BoWeather
             {
                 using (GraphicsPath path = VectorIcons.CreateRoundedRect(new RectangleF(0, 0, Width, Height), 24f))
                 {
+                    Region oldRegion = Region;
                     Region = new Region(path);
+                    if (oldRegion != null) oldRegion.Dispose();
                 }
             }
             catch { }
@@ -1062,12 +1066,21 @@ namespace BoWeather
                     return;
                 }
 
-                Rectangle screen = Screen.PrimaryScreen.WorkingArea;
+                Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
+                int offsetX = (_overlay != null) ? _overlay.Bounds.Left : 0;
+                int offsetY = (_overlay != null) ? _overlay.Bounds.Top : 0;
+                Rectangle screen = new Rectangle(
+                    workArea.Left - offsetX,
+                    workArea.Top - offsetY,
+                    workArea.Width,
+                    workArea.Height);
                 int floorY = screen.Bottom;
 
                 // 1. Click Hero Card (Plant Christmas Tree)
                 if (_heroCardRect.Contains(e.Location))
                 {
+                    if (_mgr.TotalItemCount >= MAX_DECORATIONS) return;
+
                     // If it isn't snowing, turn snow on!
                     if (_overlay != null && _overlay.Particles != null)
                     {
@@ -1132,6 +1145,8 @@ namespace BoWeather
 
         private void HandleTileClick(string id, Rectangle screen, int floorY)
         {
+            if (_mgr.TotalItemCount >= MAX_DECORATIONS) return;
+
             // Automatically ensure snow mode is visible when adding decorations
             if (_overlay != null && _overlay.Particles != null)
             {
@@ -1220,7 +1235,23 @@ namespace BoWeather
             bool hb = _behindToggleRect.Contains(e.Location);
             if (hb != _hoverBehind) { _hoverBehind = hb; needRepaint = true; }
 
+            bool anyHover = hc || hh || (ht >= 0) || hta || hb;
+            Cursor targetCursor = anyHover ? Cursors.Hand : Cursors.Default;
+            if (Cursor != targetCursor) Cursor = targetCursor;
+
             if (needRepaint) Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _hoverClose = false;
+            _hoverHero = false;
+            _hoveredTile = -1;
+            _hoverTakeAll = false;
+            _hoverBehind = false;
+            Cursor = Cursors.Default;
+            Invalidate();
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -1233,6 +1264,12 @@ namespace BoWeather
         {
             if (disposing)
             {
+                if (Region != null)
+                {
+                    Region oldRegion = Region;
+                    Region = null;
+                    oldRegion.Dispose();
+                }
                 if (_headerTitleFont != null) _headerTitleFont.Dispose();
                 if (_headerSubFont != null) _headerSubFont.Dispose();
                 if (_heroTitleFont != null) _heroTitleFont.Dispose();

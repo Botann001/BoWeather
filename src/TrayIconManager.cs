@@ -145,7 +145,7 @@ namespace BoWeather
 
             BuildContextMenu();
             if (_controlCenter != null && !_controlCenter.IsDisposed) _controlCenter.Invalidate();
-            if (_widgetForm != null && !_widgetForm.IsDisposed) _widgetForm.Invalidate();
+            if (_widgetForm != null && !_widgetForm.IsDisposed) _widgetForm.UpdateEffect();
         }
 
         private Icon GenerateTrayIcon()
@@ -208,7 +208,7 @@ namespace BoWeather
             {
                 if (_overlay != null && _overlay.Christmas != null)
                 {
-                    using (ChristmasDecorForm form = new ChristmasDecorForm(_overlay.Christmas, _overlay, true))
+                    using (ChristmasDecorForm form = new ChristmasDecorForm(_overlay.Christmas, _overlay, IsDarkMode, _currentLanguage == AppLanguage.Indonesian))
                     {
                         form.ShowDialog();
                     }
@@ -302,7 +302,7 @@ namespace BoWeather
             _pauseItem = new MenuItem(isId ? "⏸️ Jeda Animasi Manual" : "⏸️ Pause Animation", delegate
             {
                 _overlay.IsPaused = !_overlay.IsPaused;
-                _pauseItem.Checked = _overlay.IsPaused;
+                UpdatePauseState();
             });
             _pauseItem.Checked = _overlay.IsPaused;
             menu.MenuItems.Add(_pauseItem);
@@ -327,7 +327,12 @@ namespace BoWeather
             });
             menu.MenuItems.Add(exitItem);
 
+            ContextMenu oldMenu = _notifyIcon.ContextMenu;
             _notifyIcon.ContextMenu = menu;
+            if (oldMenu != null && oldMenu != menu)
+            {
+                oldMenu.Dispose();
+            }
         }
 
         public void SetEffect(EffectType effect)
@@ -472,6 +477,9 @@ namespace BoWeather
 
             if (_notifyIcon != null)
             {
+                ContextMenu oldMenu = _notifyIcon.ContextMenu;
+                _notifyIcon.ContextMenu = null;
+                if (oldMenu != null) oldMenu.Dispose();
                 _notifyIcon.Visible = false;
                 _notifyIcon.Dispose();
             }

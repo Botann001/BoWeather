@@ -139,6 +139,8 @@ namespace BoWeather
         private DateTime _lastScanTime = DateTime.MinValue;
         private int _screenWidth;
         private int _screenHeight;
+        private int _offsetX;
+        private int _offsetY;
 
         public List<Rectangle> AllAppBounds
         {
@@ -187,18 +189,22 @@ namespace BoWeather
             }
         }
 
-        public WindowManager(IntPtr selfHandle, int screenWidth, int screenHeight)
+        public WindowManager(IntPtr selfHandle, int screenWidth, int screenHeight, int offsetX = 0, int offsetY = 0)
         {
             _selfHandle = selfHandle;
             _screenWidth = screenWidth;
             _screenHeight = screenHeight;
+            _offsetX = offsetX;
+            _offsetY = offsetY;
             InitFloorSnow(screenWidth);
         }
 
-        public void SetDimensions(int screenWidth, int screenHeight)
+        public void SetDimensions(int screenWidth, int screenHeight, int offsetX = 0, int offsetY = 0)
         {
             _screenWidth = screenWidth;
             _screenHeight = screenHeight;
+            _offsetX = offsetX;
+            _offsetY = offsetY;
             InitFloorSnow(screenWidth);
         }
 
@@ -363,14 +369,27 @@ namespace BoWeather
                 int h = rect.Bottom - rect.Top;
                 if (w < 250 || h < 150) return true;
 
-                scannedAppBounds.Add(new Rectangle(rect.Left, rect.Top, w, h));
+                // Convert to overlay-local coordinates and ignore windows on other monitors
+                int localLeft = rect.Left - _offsetX;
+                int localTop = rect.Top - _offsetY;
+                int interLeft = Math.Max(0, localLeft);
+                int interTop = Math.Max(0, localTop);
+                int interRight = Math.Min(_screenWidth, localLeft + w);
+                int interBottom = Math.Min(_screenHeight, localTop + h);
+                if (interRight - interLeft < 40 || interBottom - interTop < 40)
+                {
+                    return true;
+                }
+
+                Rectangle localBounds = new Rectangle(localLeft, localTop, w, h);
+                scannedAppBounds.Add(localBounds);
 
                 // Check if this window is MAXIMIZED or FULLSCREEN
                 bool isMaximized = IsZoomed(hWnd) || ((style & WS_MAXIMIZE) != 0);
                 if (!isMaximized)
                 {
                     // Size check: spans the entire screen
-                    if (rect.Left <= 12 && rect.Top <= 12 && w >= _screenWidth - 40 && h >= _screenHeight - 90)
+                    if (localLeft <= 12 && localTop <= 12 && w >= _screenWidth - 40 && h >= _screenHeight - 90)
                     {
                         isMaximized = true;
                     }
@@ -378,7 +397,7 @@ namespace BoWeather
 
                 if (isMaximized)
                 {
-                    // If a maximized window is reached in Z-order:
+                    // If a maximized window on this monitor is reached in Z-order:
                     // Any window below it is completely occluded!
                     // Stop enumeration immediately.
                     stopEnumeration = true;
@@ -387,20 +406,20 @@ namespace BoWeather
 
                 // CRITICAL: Floating window must have its titlebar on screen
                 // Never put snow if Top < 15 (e.g. Snap Bar dropping from top bezel or window dragged off top)
-                if (rect.Top < 15 || rect.Top >= _screenHeight - 100)
+                if (localTop < 15 || localTop >= _screenHeight - 100)
                 {
                     return true;
                 }
 
                 // For floating windows:
                 // Check if its top ledge (where snow sits) is occluded by ANY higher window in Z-order!
-                Rectangle titleBar = new Rectangle(rect.Left, rect.Top, w, 35);
+                Rectangle titleBar = new Rectangle(localLeft, localTop, w, 35);
                 for (int c = 0; c < coveredRects.Count; c++)
                 {
                     if (coveredRects[c].IntersectsWith(titleBar))
                     {
                         // Its titlebar is covered by a window in front of it! Skip!
-                        coveredRects.Add(new Rectangle(rect.Left, rect.Top, w, h));
+                        coveredRects.Add(localBounds);
                         return true;
                     }
                 }
@@ -408,9 +427,9 @@ namespace BoWeather
                 // This is a visible floating window!
                 WindowInfo info = new WindowInfo();
                 info.Handle = hWnd;
-                info.Bounds = new Rectangle(rect.Left, rect.Top, w, h);
+                info.Bounds = localBounds;
                 scanned.Add(info);
-                coveredRects.Add(info.Bounds);
+                coveredRects.Add(localBounds);
 
                 // Limit active floating snow windows to prevent visual clutter
                 if (scanned.Count >= 3)
