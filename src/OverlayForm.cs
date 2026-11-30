@@ -174,6 +174,10 @@ namespace BoWeather
         private readonly WindowManager _windowManager;
         private readonly ParticleSystem _particleSystem;
         private readonly StringBuilder _fgClassBuffer = new StringBuilder(256);
+        private readonly bool _isPrimary;
+        private Screen _targetScreen;
+        private readonly List<OverlayForm> _secondaryOverlays = new List<OverlayForm>();
+        private OverlayForm _activeHookOverlay = null;
         private Bitmap _backBuffer;
         private Graphics _bufferGraphics;
         private bool _isPaused = false;
@@ -185,13 +189,31 @@ namespace BoWeather
         private bool _isChristmasInteracting = false;
         private int _topmostCounter = 0;
 
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        public bool IsPrimary { get { return _isPrimary; } }
+        public IList<OverlayForm> SecondaryOverlays { get { return _secondaryOverlays.AsReadOnly(); } }
+        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting; } }
         public ParticleSystem Particles { get { return _particleSystem; } }
         public WindowManager WindowMgr { get { return _windowManager; } }
         public ChristmasManager Christmas { get { return _particleSystem != null ? _particleSystem.Christmas : null; } }
         public bool IsPaused
         {
             get { return _isPaused; }
-            set { _isPaused = value; }
+            set
+            {
+                _isPaused = value;
+                if (_isPrimary)
+                {
+                    for (int i = 0; i < _secondaryOverlays.Count; i++)
+                    {
+                        _secondaryOverlays[i]._isPaused = value;
+                    }
+                }
+            }
         }
 
         public bool AutoPauseOnFullscreenGame
@@ -204,51 +226,70 @@ namespace BoWeather
                 {
                     _wasAutoPaused = false;
                 }
+                if (_isPrimary)
+                {
+                    for (int i = 0; i < _secondaryOverlays.Count; i++)
+                    {
+                        _secondaryOverlays[i].AutoPauseOnFullscreenGame = value;
+                    }
+                }
             }
         }
 
-        public OverlayForm()
+        public OverlayForm() : this(Screen.PrimaryScreen, true)
         {
+        }
+
+        private OverlayForm(Screen targetScreen, bool isPrimary)
+        {
+            _isPrimary = isPrimary;
+            _targetScreen = targetScreen ?? Screen.PrimaryScreen;
+
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
 
-            Screen primary = Screen.PrimaryScreen;
-            Rectangle scrBounds = (primary != null) ? primary.Bounds : new Rectangle(0, 0, 1920, 1080);
+            Rectangle scrBounds = (_targetScreen != null) ? _targetScreen.Bounds : new Rectangle(0, 0, 1920, 1080);
             Bounds = scrBounds;
             int vw = scrBounds.Width;
             int vh = scrBounds.Height;
 
             _windowManager = new WindowManager(this.Handle, vw, vh, scrBounds.Left, scrBounds.Top);
-            _particleSystem = new ParticleSystem(vw, vh);
+            _particleSystem = new ParticleSystem(vw, vh, _isPrimary);
 
             _taskbarTop = GetTaskbarTop();
             _particleSystem.TaskbarTop = _taskbarTop;
 
-            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
-
-            try
-            {
-                _mouseProc = MouseHookCallback;
-                IntPtr hMod = Marshal.GetHINSTANCE(typeof(OverlayForm).Module);
-                _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, hMod, 0);
-            }
-            catch {}
-
-            try
-            {
-                RegisterHotKey(this.Handle, HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, (uint)Keys.W);
-            }
-            catch {}
-
             InitBuffers(vw, vh);
 
-            _renderTimer = new Timer();
-            _renderTimer.Interval = 14; // Avoid Windows 15.6ms clock rounding 16ms up to 31.2ms (32 FPS)
-            _renderTimer.Tick += OnRenderTick;
-            _renderTimer.Start();
+            if (_isPrimary)
+            {
+                _particleSystem.SnowplowSummoned += OnPrimarySnowplowSummoned;
+                SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+
+                try
+                {
+                    _mouseProc = MouseHookCallback;
+                    IntPtr hMod = Marshal.GetHINSTANCE(typeof(OverlayForm).Module);
+                    _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, hMod, 0);
+                }
+                catch {}
+
+                try
+                {
+                    RegisterHotKey(this.Handle, HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, (uint)Keys.W);
+                }
+                catch {}
+
+                RebuildSecondaryOverlays();
+
+                _renderTimer = new Timer();
+                _renderTimer.Interval = 14; // Avoid Windows 15.6ms clock rounding 16ms up to 31.2ms (32 FPS)
+                _renderTimer.Tick += OnRenderTick;
+                _renderTimer.Start();
+            }
         }
 
         protected override void WndProc(ref Message m)
@@ -304,8 +345,8 @@ namespace BoWeather
         private void SyncDisplayBounds()
         {
             if (IsDisposed) return;
-            Screen primary = Screen.PrimaryScreen;
-            Rectangle scrBounds = (primary != null) ? primary.Bounds : new Rectangle(0, 0, 1920, 1080);
+            _targetScreen = Screen.PrimaryScreen;
+            Rectangle scrBounds = (_targetScreen != null) ? _targetScreen.Bounds : new Rectangle(0, 0, 1920, 1080);
             Bounds = scrBounds;
             _taskbarTop = GetTaskbarTop();
             if (_particleSystem != null)
@@ -315,6 +356,88 @@ namespace BoWeather
             if (_windowManager != null)
             {
                 _windowManager.SetDimensions(scrBounds.Width, scrBounds.Height, scrBounds.Left, scrBounds.Top);
+            }
+            if (_isPrimary)
+            {
+                RebuildSecondaryOverlays();
+            }
+        }
+
+        private void DisposeSecondaryOverlays()
+        {
+            _activeHookOverlay = null;
+            for (int i = 0; i < _secondaryOverlays.Count; i++)
+            {
+                OverlayForm sec = _secondaryOverlays[i];
+                try
+                {
+                    if (sec != null && !sec.IsDisposed)
+                    {
+                        sec.Close();
+                        sec.Dispose();
+                    }
+                }
+                catch { }
+            }
+            _secondaryOverlays.Clear();
+        }
+
+        private void RebuildSecondaryOverlays()
+        {
+            if (!_isPrimary || IsDisposed) return;
+
+            DisposeSecondaryOverlays();
+
+            Screen primary = Screen.PrimaryScreen;
+            Screen[] allScreens = Screen.AllScreens;
+            for (int i = 0; i < allScreens.Length; i++)
+            {
+                Screen scr = allScreens[i];
+                if (scr == null) continue;
+                if (scr.Primary || (primary != null && scr.Bounds == primary.Bounds)) continue;
+
+                OverlayForm sec = new OverlayForm(scr, false);
+                SyncSettingsTo(sec);
+                _secondaryOverlays.Add(sec);
+                sec.Show();
+                sec.RenderFrame();
+            }
+        }
+
+        private void SyncSettingsTo(OverlayForm sec)
+        {
+            if (sec == null || sec.IsDisposed || _particleSystem == null || sec._particleSystem == null) return;
+
+            sec._isPaused = _isPaused;
+            sec._autoPauseOnFullscreenGame = _autoPauseOnFullscreenGame;
+
+            ParticleSystem dst = sec._particleSystem;
+            if (dst.CurrentEffect != _particleSystem.CurrentEffect)
+            {
+                dst.SwitchEffect(_particleSystem.CurrentEffect);
+            }
+            if (dst.Density != _particleSystem.Density)
+            {
+                dst.Density = _particleSystem.Density;
+            }
+            dst.Wind = _particleSystem.Wind;
+            dst.Direction = _particleSystem.Direction;
+            dst.EnableWindowPhysics = _particleSystem.EnableWindowPhysics;
+            if (dst.Snowplow != null && _particleSystem.Snowplow != null)
+            {
+                dst.Snowplow.AutoPatrolEnabled = _particleSystem.Snowplow.AutoPatrolEnabled;
+            }
+        }
+
+        private void OnPrimarySnowplowSummoned()
+        {
+            for (int i = 0; i < _secondaryOverlays.Count; i++)
+            {
+                OverlayForm sec = _secondaryOverlays[i];
+                if (sec != null && !sec.IsDisposed && sec._particleSystem != null)
+                {
+                    sec._particleSystem.SummonSnowplowLocal();
+                }
             }
         }
 
@@ -375,8 +498,11 @@ namespace BoWeather
                     if (!_wasAutoPaused)
                     {
                         _wasAutoPaused = true;
-                        _bufferGraphics.Clear(Color.FromArgb(0, 0, 0, 0));
-                        RenderLayeredWindow();
+                        ClearAndRenderEmpty();
+                        for (int i = 0; i < _secondaryOverlays.Count; i++)
+                        {
+                            _secondaryOverlays[i].ClearAndRenderEmpty();
+                        }
                         if (TrayManager != null) TrayManager.OnFullscreenStateChanged(true);
                     }
                     return; // 0% CPU, 0% GPU while playing games!
@@ -387,42 +513,63 @@ namespace BoWeather
                     _wasAutoPaused = false;
                     if (TrayManager != null) TrayManager.OnFullscreenStateChanged(false);
                 }
-                else
+
+                RenderFrame();
+
+                for (int i = 0; i < _secondaryOverlays.Count; i++)
                 {
-                    _wasAutoPaused = false;
+                    OverlayForm sec = _secondaryOverlays[i];
+                    if (sec != null && !sec.IsDisposed)
+                    {
+                        SyncSettingsTo(sec);
+                        sec.RenderFrame();
+                    }
                 }
-
-                _topmostCounter++;
-                if (_topmostCounter >= 60)
-                {
-                    _topmostCounter = 0;
-                    SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-
-                _taskbarTop = GetTaskbarTop();
-                _particleSystem.TaskbarTop = _taskbarTop;
-
-                _windowManager.RefreshWindows(false);
-
-                Point cursor = Cursor.Position;
-                int mouseX = cursor.X - Bounds.Left;
-                int mouseY = cursor.Y - Bounds.Top;
-                bool isMouseDown = (_mouseHook == IntPtr.Zero) && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
-
-                if (_particleSystem.Christmas != null)
-                {
-                    _particleSystem.Christmas.UpdateHover(mouseX, mouseY);
-                }
-
-                _particleSystem.Update(_windowManager, mouseX, mouseY, isMouseDown);
-
-                _bufferGraphics.Clear(Color.FromArgb(0, 0, 0, 0));
-
-                _particleSystem.Draw(_bufferGraphics, _windowManager);
-
-                RenderLayeredWindow();
             }
             catch { }
+        }
+
+        internal void ClearAndRenderEmpty()
+        {
+            if (IsDisposed || _bufferGraphics == null) return;
+            _bufferGraphics.Clear(Color.FromArgb(0, 0, 0, 0));
+            RenderLayeredWindow();
+        }
+
+        internal void RenderFrame()
+        {
+            if (IsDisposed || _bufferGraphics == null) return;
+
+            _topmostCounter++;
+            if (_topmostCounter >= 60)
+            {
+                _topmostCounter = 0;
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+
+            _taskbarTop = GetTaskbarTop();
+            _particleSystem.TaskbarTop = _taskbarTop;
+
+            _windowManager.RefreshWindows(false);
+
+            Point cursor = Cursor.Position;
+            bool cursorOnMonitor = Bounds.Contains(cursor);
+            int mouseX = cursorOnMonitor ? (cursor.X - Bounds.Left) : -9999;
+            int mouseY = cursorOnMonitor ? (cursor.Y - Bounds.Top) : -9999;
+            bool isMouseDown = cursorOnMonitor && _isPrimary && (_mouseHook == IntPtr.Zero) && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+
+            if (_isPrimary && _particleSystem.Christmas != null)
+            {
+                _particleSystem.Christmas.UpdateHover(mouseX, mouseY);
+            }
+
+            _particleSystem.Update(_windowManager, mouseX, mouseY, isMouseDown);
+
+            _bufferGraphics.Clear(Color.FromArgb(0, 0, 0, 0));
+
+            _particleSystem.Draw(_bufferGraphics, _windowManager);
+
+            RenderLayeredWindow();
         }
 
         private static bool IsDesktopWindow(IntPtr hWnd)
@@ -446,17 +593,24 @@ namespace BoWeather
 
         private int GetTaskbarTop()
         {
-            IntPtr hTaskbar = FindWindow("Shell_TrayWnd", null);
-            if (hTaskbar != IntPtr.Zero)
+            if (_isPrimary)
             {
-                RECT tbRect;
-                if (GetWindowRect(hTaskbar, out tbRect) && tbRect.Top > 100 && tbRect.Top < Bounds.Height)
+                IntPtr hTaskbar = FindWindow("Shell_TrayWnd", null);
+                if (hTaskbar != IntPtr.Zero)
                 {
-                    return tbRect.Top - Bounds.Top;
+                    RECT tbRect;
+                    if (GetWindowRect(hTaskbar, out tbRect))
+                    {
+                        int localTop = tbRect.Top - Bounds.Top;
+                        if (localTop > 100 && localTop < Bounds.Height)
+                        {
+                            return localTop;
+                        }
+                    }
                 }
             }
 
-            Screen scr = Screen.PrimaryScreen;
+            Screen scr = _targetScreen ?? Screen.FromHandle(this.Handle);
             if (scr != null)
             {
                 int waBottom = scr.WorkingArea.Bottom - Bounds.Top;
@@ -497,6 +651,20 @@ namespace BoWeather
             return false;
         }
 
+        private OverlayForm FindOverlayAt(int screenX, int screenY)
+        {
+            if (Bounds.Contains(screenX, screenY)) return this;
+            for (int i = 0; i < _secondaryOverlays.Count; i++)
+            {
+                OverlayForm sec = _secondaryOverlays[i];
+                if (sec != null && !sec.IsDisposed && sec.Bounds.Contains(screenX, screenY))
+                {
+                    return sec;
+                }
+            }
+            return null;
+        }
+
         private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             try
@@ -506,242 +674,263 @@ namespace BoWeather
                     int msg = wParam.ToInt32();
                     MSLLHOOKSTRUCT hook = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
 
-                    // Multi-monitor fast-path: if cursor is on secondary monitor and no drag/interaction
-                    // is currently active, pass through immediately.
-                    if (!Bounds.Contains(hook.pt.x, hook.pt.y) && !_isHookInteracting && !_isChristmasInteracting && !_isRightClickInteracting)
+                    OverlayForm target = (_activeHookOverlay != null && _activeHookOverlay.IsInteracting && !_activeHookOverlay.IsDisposed)
+                        ? _activeHookOverlay
+                        : FindOverlayAt(hook.pt.x, hook.pt.y);
+
+                    if (target == null)
                     {
                         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                     }
 
-                    int mouseX = hook.pt.x - Bounds.Left;
-                    int mouseY = hook.pt.y - Bounds.Top;
-
-                    if (msg == WM_LBUTTONDOWN)
+                    bool consume = target.ProcessHookMouseEvent(msg, hook);
+                    if (target.IsInteracting)
                     {
-                        // 1. Did the user click an existing Snowball / Snowman?
-                        Snowball hit = _particleSystem.Snowballs.HitTest(mouseX, mouseY);
-                        if (hit != null)
-                        {
-                            _isHookInteracting = true;
-                            _particleSystem.Snowballs.StartDrag(hit, mouseX, mouseY);
-                            return (IntPtr)1; // Consume event! No Desktop Selection Box!
-                        }
-
-                        // 1.2. Did the user click the Snowplow truck? (Left click reverses direction)
-                        if (_particleSystem.Snowplow != null && _particleSystem.Snowplow.HitTest(mouseX, mouseY))
-                        {
-                            _particleSystem.Snowplow.ReverseDirection();
-                            _particleSystem.SpawnSnowPuff(mouseX, mouseY, 12);
-                            return (IntPtr)1;
-                        }
-
-                        // 1.5. Did the user click on a Christmas accessory (Delete button, Light handle, Tree, Star, or Gift)?
-                        bool canInteractChristmas = true;
-                        if (_particleSystem.Christmas != null && _particleSystem.Christmas.BehindActiveWindows)
-                        {
-                            IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
-                            IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
-                            if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
-                            if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
-                            {
-                                canInteractChristmas = false;
-                            }
-                        }
-
-                        if (canInteractChristmas && _particleSystem.Christmas != null)
-                        {
-                            int hitPart;
-                            object xHit = _particleSystem.Christmas.HitTest(mouseX, mouseY, out hitPart);
-                            if (xHit != null)
-                            {
-                                if (hitPart == ChristmasManager.PART_DELETE)
-                                {
-                                    _particleSystem.Christmas.RemoveItem(xHit);
-                                    _particleSystem.SpawnSnowPuff(mouseX, mouseY, 18);
-                                    return (IntPtr)1; // Consume event!
-                                }
-                                else
-                                {
-                                    _isChristmasInteracting = true;
-                                    _particleSystem.Christmas.StartDrag(xHit, hitPart, mouseX, mouseY);
-                                    return (IntPtr)1; // Consume event!
-                                }
-                            }
-                        }
-
-                        // 2. Did the user click on a snow surface?
-                        if (IsPointOnSnowSurface(mouseX, mouseY))
-                        {
-                            IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
-
-                            // Allow rolling on desktop or taskbar, or on active floating window snow ledge
-                            bool canRoll = false;
-                            if (IsDesktopOrTaskbarWindow(wndUnderCursor) || (hook.pt.y >= _taskbarTop - 45 && hook.pt.y <= _taskbarTop + 25))
-                            {
-                                canRoll = true;
-                            }
-                            else
-                            {
-                                // Check if clicking the top snow ledge of an active floating window
-                                List<WindowInfo> windows = _windowManager.ActiveWindows;
-                                for (int w = 0; w < windows.Count; w++)
-                                {
-                                    WindowInfo win = windows[w];
-                                    Rectangle b = win.Bounds;
-                                    if (mouseX >= b.Left && mouseX <= b.Right && mouseY >= b.Top - 35 && mouseY <= b.Top + 6)
-                                    {
-                                        canRoll = true;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (canRoll)
-                            {
-                                _isHookInteracting = true;
-                                _particleSystem.Snowballs.StartCandidateRoll(mouseX, mouseY);
-
-                                // Consume event on desktop so Windows doesn't create desktop selection rectangle
-                                if (IsDesktopWindow(wndUnderCursor))
-                                {
-                                    return (IntPtr)1;
-                                }
-                            }
-                        }
+                        _activeHookOverlay = target;
                     }
-                    else if (msg == WM_MOUSEMOVE)
+                    else if (_activeHookOverlay == target)
                     {
-                        if (_isHookInteracting)
-                        {
-                            int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
-                            _particleSystem.Snowballs.OnMouseMove(mouseX, mouseY, _windowManager, Bounds.Width, floorY, _particleSystem.SpawnSnowPuff);
-                        }
-                        else if (_isChristmasInteracting && _particleSystem.Christmas != null)
-                        {
-                            int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
-                            _particleSystem.Christmas.OnMouseMove(mouseX, mouseY, _windowManager, Bounds.Width, floorY, _particleSystem.SpawnSnowPuff);
-                        }
-                        // If user is not dragging, do ZERO work inside WH_MOUSE_LL hook for maximum cursor responsiveness!
+                        _activeHookOverlay = null;
                     }
-                    else if (msg == WM_LBUTTONUP)
+
+                    if (consume)
                     {
-                        if (_isChristmasInteracting && _particleSystem.Christmas != null)
-                        {
-                            _isChristmasInteracting = false;
-                            int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
-                            _particleSystem.Christmas.OnMouseUp(mouseX, mouseY, _windowManager, floorY, _particleSystem.SpawnSnowPuff);
-                            IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
-                            if (IsDesktopWindow(wndUnderCursor))
-                            {
-                                return (IntPtr)1;
-                            }
-                        }
-
-                        if (_isHookInteracting)
-                        {
-                            _isHookInteracting = false;
-                            int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
-                            _particleSystem.Snowballs.OnMouseUp(mouseX, mouseY, _windowManager, floorY, _particleSystem.SpawnSnowPuff);
-                            IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
-                            if (IsDesktopWindow(wndUnderCursor))
-                            {
-                                return (IntPtr)1; // Consume event so desktop doesn't receive mouse-up
-                            }
-                        }
-                    }
-                    else if (msg == WM_RBUTTONDOWN)
-                    {
-                        // Right-click on Christmas Accessory to immediately delete it!
-                        bool canInteractChristmas = true;
-                        if (_particleSystem.Christmas != null && _particleSystem.Christmas.BehindActiveWindows)
-                        {
-                            IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
-                            IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
-                            if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
-                            if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
-                            {
-                                canInteractChristmas = false;
-                            }
-                        }
-
-                        if (canInteractChristmas && _particleSystem.Christmas != null)
-                        {
-                            int hitPart;
-                            object xHit = _particleSystem.Christmas.HitTest(mouseX, mouseY, out hitPart);
-                            if (xHit != null)
-                            {
-                                _isRightClickInteracting = true;
-                                _particleSystem.Christmas.RemoveItem(xHit);
-                                _particleSystem.SpawnSnowPuff(mouseX, mouseY, 20);
-                                return (IntPtr)1;
-                            }
-                        }
-
-                        // Right-click Snowplow truck -> toggle Turbo boost!
-                        if (_particleSystem.Snowplow != null && _particleSystem.Snowplow.HitTest(mouseX, mouseY))
-                        {
-                            _isRightClickInteracting = true;
-                            _particleSystem.Snowplow.IsTurbo = !_particleSystem.Snowplow.IsTurbo;
-                            _particleSystem.SpawnSnowPuff(mouseX, mouseY, 16);
-                            return (IntPtr)1;
-                        }
-
-                        Snowball hit = _particleSystem.Snowballs.HitTest(mouseX, mouseY);
-                        if (hit != null)
-                        {
-                            _isRightClickInteracting = true;
-                            _particleSystem.Snowballs.ShatterBall(hit, _particleSystem.SpawnSnowPuff);
-                            return (IntPtr)1; // Consume event! Shatter into flurry, no desktop context menu!
-                        }
-
-                        // Right-click on snow surface
-                        if (IsPointOnSnowSurface(mouseX, mouseY))
-                        {
-                            IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
-                            if (IsDesktopWindow(wndUnderCursor))
-                            {
-                                _isRightClickInteracting = true;
-                                _particleSystem.SpawnSnowPuff(mouseX, mouseY, 16);
-                                return (IntPtr)1; // Consume event so no desktop context menu!
-                            }
-                        }
-                    }
-                    else if (msg == WM_RBUTTONUP)
-                    {
-                        if (_isRightClickInteracting)
-                        {
-                            _isRightClickInteracting = false;
-                            return (IntPtr)1;
-                        }
-                    }
-                    else if (msg == WM_MOUSEWHEEL && _particleSystem.Christmas != null)
-                    {
-                        bool canInteractChristmas = true;
-                        if (_particleSystem.Christmas.BehindActiveWindows)
-                        {
-                            IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
-                            IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
-                            if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
-                            if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
-                            {
-                                canInteractChristmas = false;
-                            }
-                        }
-
-                        if (canInteractChristmas)
-                        {
-                            int delta = (short)((hook.mouseData >> 16) & 0xFFFF);
-                            if (_particleSystem.Christmas.AdjustScaleAt(mouseX, mouseY, delta))
-                            {
-                                return (IntPtr)1;
-                            }
-                        }
+                        return (IntPtr)1;
                     }
                 }
             }
             catch { }
 
             return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private bool ProcessHookMouseEvent(int msg, MSLLHOOKSTRUCT hook)
+        {
+            int mouseX = hook.pt.x - Bounds.Left;
+            int mouseY = hook.pt.y - Bounds.Top;
+
+            if (msg == WM_LBUTTONDOWN)
+            {
+                // 1. Did the user click an existing Snowball / Snowman?
+                Snowball hit = _particleSystem.Snowballs.HitTest(mouseX, mouseY);
+                if (hit != null)
+                {
+                    _isHookInteracting = true;
+                    _particleSystem.Snowballs.StartDrag(hit, mouseX, mouseY);
+                    return true; // Consume event! No Desktop Selection Box!
+                }
+
+                // 1.2. Did the user click the Snowplow truck? (Left click reverses direction)
+                if (_particleSystem.Snowplow != null && _particleSystem.Snowplow.HitTest(mouseX, mouseY))
+                {
+                    _particleSystem.Snowplow.ReverseDirection();
+                    _particleSystem.SpawnSnowPuff(mouseX, mouseY, 12);
+                    return true;
+                }
+
+                // 1.5. Did the user click on a Christmas accessory (Delete button, Light handle, Tree, Star, or Gift)?
+                bool canInteractChristmas = true;
+                if (_particleSystem.Christmas != null && _particleSystem.Christmas.BehindActiveWindows)
+                {
+                    IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
+                    IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
+                    if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
+                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
+                    {
+                        canInteractChristmas = false;
+                    }
+                }
+
+                if (canInteractChristmas && _particleSystem.Christmas != null)
+                {
+                    int hitPart;
+                    object xHit = _particleSystem.Christmas.HitTest(mouseX, mouseY, out hitPart);
+                    if (xHit != null)
+                    {
+                        if (hitPart == ChristmasManager.PART_DELETE)
+                        {
+                            _particleSystem.Christmas.RemoveItem(xHit);
+                            _particleSystem.SpawnSnowPuff(mouseX, mouseY, 18);
+                            return true; // Consume event!
+                        }
+                        else
+                        {
+                            _isChristmasInteracting = true;
+                            _particleSystem.Christmas.StartDrag(xHit, hitPart, mouseX, mouseY);
+                            return true; // Consume event!
+                        }
+                    }
+                }
+
+                // 2. Did the user click on a snow surface?
+                if (IsPointOnSnowSurface(mouseX, mouseY))
+                {
+                    IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
+
+                    // Allow rolling on desktop or taskbar, or on active floating window snow ledge
+                    bool canRoll = false;
+                    if (IsDesktopOrTaskbarWindow(wndUnderCursor) || (mouseY >= _taskbarTop - 45 && mouseY <= _taskbarTop + 25))
+                    {
+                        canRoll = true;
+                    }
+                    else
+                    {
+                        // Check if clicking the top snow ledge of an active floating window
+                        List<WindowInfo> windows = _windowManager.ActiveWindows;
+                        for (int w = 0; w < windows.Count; w++)
+                        {
+                            WindowInfo win = windows[w];
+                            Rectangle b = win.Bounds;
+                            if (mouseX >= b.Left && mouseX <= b.Right && mouseY >= b.Top - 35 && mouseY <= b.Top + 6)
+                            {
+                                canRoll = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (canRoll)
+                    {
+                        _isHookInteracting = true;
+                        _particleSystem.Snowballs.StartCandidateRoll(mouseX, mouseY);
+
+                        // Consume event on desktop so Windows doesn't create desktop selection rectangle
+                        if (IsDesktopWindow(wndUnderCursor))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            else if (msg == WM_MOUSEMOVE)
+            {
+                if (_isHookInteracting)
+                {
+                    int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
+                    _particleSystem.Snowballs.OnMouseMove(mouseX, mouseY, _windowManager, Bounds.Width, floorY, _particleSystem.SpawnSnowPuff);
+                }
+                else if (_isChristmasInteracting && _particleSystem.Christmas != null)
+                {
+                    int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
+                    _particleSystem.Christmas.OnMouseMove(mouseX, mouseY, _windowManager, Bounds.Width, floorY, _particleSystem.SpawnSnowPuff);
+                }
+            }
+            else if (msg == WM_LBUTTONUP)
+            {
+                if (_isChristmasInteracting && _particleSystem.Christmas != null)
+                {
+                    _isChristmasInteracting = false;
+                    int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
+                    _particleSystem.Christmas.OnMouseUp(mouseX, mouseY, _windowManager, floorY, _particleSystem.SpawnSnowPuff);
+                    IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
+                    if (IsDesktopWindow(wndUnderCursor))
+                    {
+                        return true;
+                    }
+                }
+
+                if (_isHookInteracting)
+                {
+                    _isHookInteracting = false;
+                    int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
+                    _particleSystem.Snowballs.OnMouseUp(mouseX, mouseY, _windowManager, floorY, _particleSystem.SpawnSnowPuff);
+                    IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
+                    if (IsDesktopWindow(wndUnderCursor))
+                    {
+                        return true; // Consume event so desktop doesn't receive mouse-up
+                    }
+                }
+            }
+            else if (msg == WM_RBUTTONDOWN)
+            {
+                // Right-click on Christmas Accessory to immediately delete it!
+                bool canInteractChristmas = true;
+                if (_particleSystem.Christmas != null && _particleSystem.Christmas.BehindActiveWindows)
+                {
+                    IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
+                    IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
+                    if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
+                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
+                    {
+                        canInteractChristmas = false;
+                    }
+                }
+
+                if (canInteractChristmas && _particleSystem.Christmas != null)
+                {
+                    int hitPart;
+                    object xHit = _particleSystem.Christmas.HitTest(mouseX, mouseY, out hitPart);
+                    if (xHit != null)
+                    {
+                        _isRightClickInteracting = true;
+                        _particleSystem.Christmas.RemoveItem(xHit);
+                        _particleSystem.SpawnSnowPuff(mouseX, mouseY, 20);
+                        return true;
+                    }
+                }
+
+                // Right-click Snowplow truck -> toggle Turbo boost!
+                if (_particleSystem.Snowplow != null && _particleSystem.Snowplow.HitTest(mouseX, mouseY))
+                {
+                    _isRightClickInteracting = true;
+                    _particleSystem.Snowplow.IsTurbo = !_particleSystem.Snowplow.IsTurbo;
+                    _particleSystem.SpawnSnowPuff(mouseX, mouseY, 16);
+                    return true;
+                }
+
+                Snowball hit = _particleSystem.Snowballs.HitTest(mouseX, mouseY);
+                if (hit != null)
+                {
+                    _isRightClickInteracting = true;
+                    _particleSystem.Snowballs.ShatterBall(hit, _particleSystem.SpawnSnowPuff);
+                    return true; // Consume event! Shatter into flurry, no desktop context menu!
+                }
+
+                // Right-click on snow surface
+                if (IsPointOnSnowSurface(mouseX, mouseY))
+                {
+                    IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
+                    if (IsDesktopWindow(wndUnderCursor))
+                    {
+                        _isRightClickInteracting = true;
+                        _particleSystem.SpawnSnowPuff(mouseX, mouseY, 16);
+                        return true; // Consume event so no desktop context menu!
+                    }
+                }
+            }
+            else if (msg == WM_RBUTTONUP)
+            {
+                if (_isRightClickInteracting)
+                {
+                    _isRightClickInteracting = false;
+                    return true;
+                }
+            }
+            else if (msg == WM_MOUSEWHEEL && _particleSystem.Christmas != null)
+            {
+                bool canInteractChristmas = true;
+                if (_particleSystem.Christmas.BehindActiveWindows)
+                {
+                    IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
+                    IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
+                    if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
+                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
+                    {
+                        canInteractChristmas = false;
+                    }
+                }
+
+                if (canInteractChristmas)
+                {
+                    int delta = (short)((hook.mouseData >> 16) & 0xFFFF);
+                    if (_particleSystem.Christmas.AdjustScaleAt(mouseX, mouseY, delta))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         private void RenderLayeredWindow()
@@ -781,17 +970,28 @@ namespace BoWeather
         {
             if (disposing)
             {
-                try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+                if (_isPrimary)
+                {
+                    try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+                    if (_particleSystem != null)
+                    {
+                        _particleSystem.SnowplowSummoned -= OnPrimarySnowplowSummoned;
+                    }
+                    DisposeSecondaryOverlays();
+                }
                 if (_mouseHook != IntPtr.Zero)
                 {
                     UnhookWindowsHookEx(_mouseHook);
                     _mouseHook = IntPtr.Zero;
                 }
-                try
+                if (_isPrimary)
                 {
-                    UnregisterHotKey(this.Handle, HOTKEY_ID);
+                    try
+                    {
+                        UnregisterHotKey(this.Handle, HOTKEY_ID);
+                    }
+                    catch {}
                 }
-                catch {}
                 if (_renderTimer != null)
                 {
                     _renderTimer.Stop();

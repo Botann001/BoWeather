@@ -31,15 +31,26 @@ namespace BoWeather.Particles
         private int _prevMouseX = -1;
         private int _prevMouseY = -1;
         private readonly SnowballManager _snowballManager = new SnowballManager();
-        private readonly ChristmasManager _christmasManager = new ChristmasManager();
+        private readonly ChristmasManager _christmasManager;
         private readonly SnowplowManager _snowplowManager = new SnowplowManager();
         private readonly List<FallingSnowShelf> _fallingSnowShelves = new List<FallingSnowShelf>();
+
+        public event Action SnowplowSummoned;
 
         public SnowballManager Snowballs { get { return _snowballManager; } }
         public ChristmasManager Christmas { get { return _christmasManager; } }
         public SnowplowManager Snowplow { get { return _snowplowManager; } }
 
         public void SummonSnowplow()
+        {
+            SummonSnowplowLocal();
+            if (SnowplowSummoned != null)
+            {
+                SnowplowSummoned();
+            }
+        }
+
+        public void SummonSnowplowLocal()
         {
             int groundY = (_taskbarTop > 100 && _taskbarTop < _screenHeight) ? _taskbarTop : _screenHeight;
             _snowplowManager.Summon(_screenWidth, groundY);
@@ -134,10 +145,14 @@ namespace BoWeather.Particles
             set { _taskbarTop = value; }
         }
 
-        public ParticleSystem(int screenWidth, int screenHeight)
+        public ParticleSystem(int screenWidth, int screenHeight, bool enableChristmas = true)
         {
             _screenWidth = screenWidth;
             _screenHeight = screenHeight;
+            if (enableChristmas)
+            {
+                _christmasManager = new ChristmasManager();
+            }
             _snowballManager.Christmas = _christmasManager;
             RebuildParticles();
         }
@@ -503,7 +518,10 @@ namespace BoWeather.Particles
             if (_currentEffect == EffectType.Snow || _isMeltingSnow || _snowballManager.Count > 0 || _snowplowManager.IsActive)
             {
                 _snowballManager.Update(winMgr, mouseX, mouseY, isMouseDown, _screenWidth, _screenHeight, groundY, SpawnSnowPuff);
-                _christmasManager.Update(winMgr, _screenWidth, _screenHeight, groundY, SpawnSnowPuff);
+                if (_christmasManager != null)
+                {
+                    _christmasManager.Update(winMgr, _screenWidth, _screenHeight, groundY, SpawnSnowPuff);
+                }
                 _snowplowManager.Update(winMgr, _snowballManager, _currentEffect, _enableWindowPhysics, _screenWidth, groundY, SpawnSnowPuff);
             }
 
@@ -1012,8 +1030,11 @@ namespace BoWeather.Particles
                 _snowballManager.Draw(g);
 
                 // Draw Christmas Accessories (Tree, Gifts, String Lights, Star Lights)
-                int groundY = (_taskbarTop > 100 && _taskbarTop < _screenHeight) ? _taskbarTop : _screenHeight;
-                _christmasManager.Draw(g, winMgr, _screenWidth, _screenHeight, groundY);
+                if (_christmasManager != null)
+                {
+                    int groundY = (_taskbarTop > 100 && _taskbarTop < _screenHeight) ? _taskbarTop : _screenHeight;
+                    _christmasManager.Draw(g, winMgr, _screenWidth, _screenHeight, groundY);
+                }
             }
 
             // 2. Draw All Falling Particles across the entire screen
