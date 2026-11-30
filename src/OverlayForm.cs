@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using BoWeather.Particles;
@@ -33,6 +34,34 @@ namespace BoWeather
 
         [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern bool DeleteObject(IntPtr hObject);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public int biSize;
+            public int biWidth;
+            public int biHeight;
+            public short biPlanes;
+            public short biBitCount;
+            public int biCompression;
+            public int biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public int biClrUsed;
+            public int biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader;
+        }
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint iUsage, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
+
+        [DllImport("kernel32.dll", EntryPoint = "RtlZeroMemory", SetLastError = false)]
+        private static extern void ZeroMemory(IntPtr dest, IntPtr size);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
@@ -83,6 +112,40 @@ namespace BoWeather
 
         [DllImport("user32.dll")]
         private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public POINT pt;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+        [DllImport("user32.dll")]
+        private static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        [DllImport("user32.dll")]
+        private static extern bool TranslateMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        private const uint WM_QUIT = 0x0012;
 
         private const int WH_MOUSE_LL = 14;
         private const int WM_MOUSEMOVE = 0x0200;
@@ -170,20 +233,34 @@ namespace BoWeather
             }
         }
 
-        private readonly Timer _renderTimer;
+        private readonly System.Windows.Forms.Timer _renderTimer;
         private readonly WindowManager _windowManager;
         private readonly ParticleSystem _particleSystem;
         private readonly StringBuilder _fgClassBuffer = new StringBuilder(256);
         private readonly bool _isPrimary;
         private Screen _targetScreen;
         private readonly List<OverlayForm> _secondaryOverlays = new List<OverlayForm>();
+        private readonly object _overlayListLock = new object();
+        private readonly object _interactionLock = new object();
         private OverlayForm _activeHookOverlay = null;
+        private Thread _hookThread;
+        private volatile uint _hookThreadId = 0;
+        private volatile bool _hookHasActiveDrag = false;
+        private ManualResetEvent _hookReady;
+        private IntPtr _cachedHandle = IntPtr.Zero;
+        private Rectangle _cachedBounds;
+        private IntPtr _memDc = IntPtr.Zero;
+        private IntPtr _dibHBitmap = IntPtr.Zero;
+        private IntPtr _oldDibBitmap = IntPtr.Zero;
+        private IntPtr _dibBits = IntPtr.Zero;
+        private int _dibWidth = 0;
+        private int _dibHeight = 0;
         private Bitmap _backBuffer;
         private Graphics _bufferGraphics;
-        private bool _isPaused = false;
+        private volatile bool _isPaused = false;
         private bool _wasAutoPaused = false;
         private bool _autoPauseOnFullscreenGame = true;
-        private int _taskbarTop;
+        private volatile int _taskbarTop;
         private bool _isHookInteracting = false;
         private bool _isRightClickInteracting = false;
         private bool _isChristmasInteracting = false;
@@ -253,10 +330,12 @@ namespace BoWeather
 
             Rectangle scrBounds = (_targetScreen != null) ? _targetScreen.Bounds : new Rectangle(0, 0, 1920, 1080);
             Bounds = scrBounds;
+            _cachedBounds = scrBounds;
+            _cachedHandle = this.Handle;
             int vw = scrBounds.Width;
             int vh = scrBounds.Height;
 
-            _windowManager = new WindowManager(this.Handle, vw, vh, scrBounds.Left, scrBounds.Top);
+            _windowManager = new WindowManager(_cachedHandle, vw, vh, scrBounds.Left, scrBounds.Top);
             _particleSystem = new ParticleSystem(vw, vh, _isPrimary);
 
             _taskbarTop = GetTaskbarTop();
@@ -269,13 +348,7 @@ namespace BoWeather
                 _particleSystem.SnowplowSummoned += OnPrimarySnowplowSummoned;
                 SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
-                try
-                {
-                    _mouseProc = MouseHookCallback;
-                    IntPtr hMod = Marshal.GetHINSTANCE(typeof(OverlayForm).Module);
-                    _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, hMod, 0);
-                }
-                catch {}
+                StartMouseHookThread();
 
                 try
                 {
@@ -285,10 +358,77 @@ namespace BoWeather
 
                 RebuildSecondaryOverlays();
 
-                _renderTimer = new Timer();
-                _renderTimer.Interval = 14; // Avoid Windows 15.6ms clock rounding 16ms up to 31.2ms (32 FPS)
+                _renderTimer = new System.Windows.Forms.Timer();
+                _renderTimer.Interval = 16; // Match 60 Hz display cadence smoothly without starving message pump
                 _renderTimer.Tick += OnRenderTick;
                 _renderTimer.Start();
+            }
+        }
+
+        private void StartMouseHookThread()
+        {
+            if (_hookThread != null) return;
+            _hookReady = new ManualResetEvent(false);
+            _hookThread = new Thread(HookThreadProc);
+            _hookThread.IsBackground = true;
+            _hookThread.Name = "BoWeatherMouseHookThread";
+            _hookThread.Priority = ThreadPriority.AboveNormal;
+            _hookThread.Start();
+            _hookReady.WaitOne(300);
+        }
+
+        private void HookThreadProc()
+        {
+            _hookThreadId = GetCurrentThreadId();
+            MSG msg;
+            PeekMessage(out msg, IntPtr.Zero, 0, 0, 0);
+
+            try
+            {
+                _mouseProc = MouseHookCallback;
+                IntPtr hMod = GetModuleHandle(null);
+                if (hMod == IntPtr.Zero) hMod = Marshal.GetHINSTANCE(typeof(OverlayForm).Module);
+                _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, hMod, 0);
+            }
+            catch { }
+
+            if (_hookReady != null)
+            {
+                try { _hookReady.Set(); } catch { }
+            }
+
+            while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                TranslateMessage(ref msg);
+                DispatchMessage(ref msg);
+            }
+
+            if (_mouseHook != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_mouseHook);
+                _mouseHook = IntPtr.Zero;
+            }
+            _hookThreadId = 0;
+        }
+
+        private void StopMouseHookThread()
+        {
+            if (_hookThread == null) return;
+            if (_hookReady != null)
+            {
+                try { _hookReady.WaitOne(200); } catch { }
+            }
+            uint tid = _hookThreadId;
+            if (tid != 0)
+            {
+                PostThreadMessage(tid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            }
+            try { _hookThread.Join(300); } catch { }
+            _hookThread = null;
+            if (_hookReady != null)
+            {
+                try { _hookReady.Close(); } catch { }
+                _hookReady = null;
             }
         }
 
@@ -305,13 +445,88 @@ namespace BoWeather
             base.WndProc(ref m);
         }
 
+        private void DisposeBuffers()
+        {
+            if (_bufferGraphics != null)
+            {
+                _bufferGraphics.Dispose();
+                _bufferGraphics = null;
+            }
+            if (_backBuffer != null)
+            {
+                _backBuffer.Dispose();
+                _backBuffer = null;
+            }
+            if (_memDc != IntPtr.Zero)
+            {
+                if (_oldDibBitmap != IntPtr.Zero)
+                {
+                    SelectObject(_memDc, _oldDibBitmap);
+                    _oldDibBitmap = IntPtr.Zero;
+                }
+                DeleteDC(_memDc);
+                _memDc = IntPtr.Zero;
+            }
+            if (_dibHBitmap != IntPtr.Zero)
+            {
+                DeleteObject(_dibHBitmap);
+                _dibHBitmap = IntPtr.Zero;
+            }
+            _dibBits = IntPtr.Zero;
+            _dibWidth = 0;
+            _dibHeight = 0;
+        }
+
         private void InitBuffers(int width, int height)
         {
-            if (_bufferGraphics != null) _bufferGraphics.Dispose();
-            if (_backBuffer != null) _backBuffer.Dispose();
+            DisposeBuffers();
 
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            try
+            {
+                _memDc = CreateCompatibleDC(screenDc);
+                if (_memDc != IntPtr.Zero)
+                {
+                    BITMAPINFO bmi = new BITMAPINFO();
+                    bmi.bmiHeader.biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                    bmi.bmiHeader.biWidth = width;
+                    bmi.bmiHeader.biHeight = -height; // Top-down DIB
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = 0; // BI_RGB
+
+                    _dibHBitmap = CreateDIBSection(_memDc, ref bmi, 0, out _dibBits, IntPtr.Zero, 0);
+                    if (_dibHBitmap != IntPtr.Zero && _dibBits != IntPtr.Zero)
+                    {
+                        _oldDibBitmap = SelectObject(_memDc, _dibHBitmap);
+                        _dibWidth = width;
+                        _dibHeight = height;
+                        _backBuffer = new Bitmap(width, height, width * 4, PixelFormat.Format32bppPArgb, _dibBits);
+                        _bufferGraphics = Graphics.FromImage(_backBuffer);
+                        return;
+                    }
+                }
+            }
+            finally
+            {
+                ReleaseDC(IntPtr.Zero, screenDc);
+            }
+
+            DisposeBuffers();
             _backBuffer = new Bitmap(width, height, PixelFormat.Format32bppArgb);
             _bufferGraphics = Graphics.FromImage(_backBuffer);
+        }
+
+        private void ClearBackBuffer()
+        {
+            if (_dibBits != IntPtr.Zero && _dibWidth > 0 && _dibHeight > 0)
+            {
+                ZeroMemory(_dibBits, (IntPtr)(_dibWidth * _dibHeight * 4));
+            }
+            else if (_bufferGraphics != null)
+            {
+                _bufferGraphics.Clear(Color.FromArgb(0, 0, 0, 0));
+            }
         }
 
         protected override void OnResize(EventArgs e)
@@ -319,6 +534,10 @@ namespace BoWeather
             base.OnResize(e);
             if (Bounds.Width > 0 && Bounds.Height > 0)
             {
+                lock (_overlayListLock)
+                {
+                    _cachedBounds = Bounds;
+                }
                 InitBuffers(Bounds.Width, Bounds.Height);
                 if (_particleSystem != null)
                 {
@@ -348,6 +567,10 @@ namespace BoWeather
             _targetScreen = Screen.PrimaryScreen;
             Rectangle scrBounds = (_targetScreen != null) ? _targetScreen.Bounds : new Rectangle(0, 0, 1920, 1080);
             Bounds = scrBounds;
+            lock (_overlayListLock)
+            {
+                _cachedBounds = Bounds;
+            }
             _taskbarTop = GetTaskbarTop();
             if (_particleSystem != null)
             {
@@ -365,10 +588,17 @@ namespace BoWeather
 
         private void DisposeSecondaryOverlays()
         {
-            _activeHookOverlay = null;
-            for (int i = 0; i < _secondaryOverlays.Count; i++)
+            List<OverlayForm> oldList;
+            lock (_overlayListLock)
             {
-                OverlayForm sec = _secondaryOverlays[i];
+                _activeHookOverlay = null;
+                _hookHasActiveDrag = false;
+                oldList = new List<OverlayForm>(_secondaryOverlays);
+                _secondaryOverlays.Clear();
+            }
+            for (int i = 0; i < oldList.Count; i++)
+            {
+                OverlayForm sec = oldList[i];
                 try
                 {
                     if (sec != null && !sec.IsDisposed)
@@ -379,7 +609,6 @@ namespace BoWeather
                 }
                 catch { }
             }
-            _secondaryOverlays.Clear();
         }
 
         private void RebuildSecondaryOverlays()
@@ -390,6 +619,7 @@ namespace BoWeather
 
             Screen primary = Screen.PrimaryScreen;
             Screen[] allScreens = Screen.AllScreens;
+            List<OverlayForm> created = new List<OverlayForm>();
             for (int i = 0; i < allScreens.Length; i++)
             {
                 Screen scr = allScreens[i];
@@ -398,9 +628,14 @@ namespace BoWeather
 
                 OverlayForm sec = new OverlayForm(scr, false);
                 SyncSettingsTo(sec);
-                _secondaryOverlays.Add(sec);
+                created.Add(sec);
                 sec.Show();
                 sec.RenderFrame();
+            }
+
+            lock (_overlayListLock)
+            {
+                _secondaryOverlays.AddRange(created);
             }
         }
 
@@ -532,7 +767,7 @@ namespace BoWeather
         internal void ClearAndRenderEmpty()
         {
             if (IsDisposed || _bufferGraphics == null) return;
-            _bufferGraphics.Clear(Color.FromArgb(0, 0, 0, 0));
+            ClearBackBuffer();
             RenderLayeredWindow();
         }
 
@@ -558,16 +793,19 @@ namespace BoWeather
             int mouseY = cursorOnMonitor ? (cursor.Y - Bounds.Top) : -9999;
             bool isMouseDown = cursorOnMonitor && _isPrimary && (_mouseHook == IntPtr.Zero) && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
 
-            if (_isPrimary && _particleSystem.Christmas != null)
+            lock (_interactionLock)
             {
-                _particleSystem.Christmas.UpdateHover(mouseX, mouseY);
+                if (_isPrimary && _particleSystem.Christmas != null)
+                {
+                    _particleSystem.Christmas.UpdateHover(mouseX, mouseY);
+                }
+
+                _particleSystem.Update(_windowManager, mouseX, mouseY, isMouseDown);
+
+                ClearBackBuffer();
+
+                _particleSystem.Draw(_bufferGraphics, _windowManager);
             }
-
-            _particleSystem.Update(_windowManager, mouseX, mouseY, isMouseDown);
-
-            _bufferGraphics.Clear(Color.FromArgb(0, 0, 0, 0));
-
-            _particleSystem.Draw(_bufferGraphics, _windowManager);
 
             RenderLayeredWindow();
         }
@@ -623,7 +861,7 @@ namespace BoWeather
             return Bounds.Height - 48;
         }
 
-        private bool IsPointOnSnowSurface(int x, int y)
+        private bool IsPointOnSnowSurface(int x, int y, Rectangle bounds)
         {
             if (_windowManager != null)
             {
@@ -641,8 +879,9 @@ namespace BoWeather
 
                 if (_windowManager.FloorSnowPoints != null)
                 {
-                    int floorLevel = (_taskbarTop > 100 && _taskbarTop <= Bounds.Height) ? _taskbarTop : Bounds.Height;
-                    if (y >= floorLevel - 110 && y <= Bounds.Height + 15)
+                    int tbTop = _taskbarTop;
+                    int floorLevel = (tbTop > 100 && tbTop <= bounds.Height) ? tbTop : bounds.Height;
+                    if (y >= floorLevel - 110 && y <= bounds.Height + 15)
                     {
                         return true;
                     }
@@ -653,13 +892,20 @@ namespace BoWeather
 
         private OverlayForm FindOverlayAt(int screenX, int screenY)
         {
-            if (Bounds.Contains(screenX, screenY)) return this;
-            for (int i = 0; i < _secondaryOverlays.Count; i++)
+            lock (_overlayListLock)
             {
-                OverlayForm sec = _secondaryOverlays[i];
-                if (sec != null && !sec.IsDisposed && sec.Bounds.Contains(screenX, screenY))
+                if (_cachedBounds.Contains(screenX, screenY)) return this;
+                for (int i = 0; i < _secondaryOverlays.Count; i++)
                 {
-                    return sec;
+                    OverlayForm sec = _secondaryOverlays[i];
+                    if (sec != null && !sec.IsDisposed)
+                    {
+                        Rectangle secBounds = sec._cachedBounds;
+                        if (secBounds.Contains(screenX, screenY))
+                        {
+                            return sec;
+                        }
+                    }
                 }
             }
             return null;
@@ -672,25 +918,69 @@ namespace BoWeather
                 if (nCode >= 0 && !_isPaused && _particleSystem != null && _particleSystem.CurrentEffect == EffectType.Snow)
                 {
                     int msg = wParam.ToInt32();
+
+                    // Zero-latency fast-path: normal cursor movement when no drag is active returns immediately!
+                    if (msg == WM_MOUSEMOVE && !_hookHasActiveDrag)
+                    {
+                        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                    }
+
                     MSLLHOOKSTRUCT hook = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
 
-                    OverlayForm target = (_activeHookOverlay != null && _activeHookOverlay.IsInteracting && !_activeHookOverlay.IsDisposed)
-                        ? _activeHookOverlay
-                        : FindOverlayAt(hook.pt.x, hook.pt.y);
+                    OverlayForm target;
+                    lock (_overlayListLock)
+                    {
+                        target = (_activeHookOverlay != null && _activeHookOverlay.IsInteracting && !_activeHookOverlay.IsDisposed)
+                            ? _activeHookOverlay
+                            : null;
+                    }
+                    if (target == null)
+                    {
+                        target = FindOverlayAt(hook.pt.x, hook.pt.y);
+                    }
 
                     if (target == null)
                     {
                         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                     }
 
-                    bool consume = target.ProcessHookMouseEvent(msg, hook);
-                    if (target.IsInteracting)
+                    int waitMs = (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) ? 25 : 10;
+                    bool entered = Monitor.TryEnter(target._interactionLock, waitMs);
+                    if (!entered)
                     {
-                        _activeHookOverlay = target;
+                        if (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP)
+                        {
+                            target._isHookInteracting = false;
+                            target._isChristmasInteracting = false;
+                            target._isRightClickInteracting = false;
+                            _activeHookOverlay = null;
+                            _hookHasActiveDrag = false;
+                        }
+                        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                     }
-                    else if (_activeHookOverlay == target)
+
+                    bool consume = false;
+                    try
                     {
-                        _activeHookOverlay = null;
+                        consume = target.ProcessHookMouseEvent(msg, hook);
+                    }
+                    finally
+                    {
+                        Monitor.Exit(target._interactionLock);
+                    }
+
+                    bool interacting = target.IsInteracting;
+                    _hookHasActiveDrag = interacting;
+                    lock (_overlayListLock)
+                    {
+                        if (interacting)
+                        {
+                            _activeHookOverlay = target;
+                        }
+                        else if (_activeHookOverlay == target)
+                        {
+                            _activeHookOverlay = null;
+                        }
                     }
 
                     if (consume)
@@ -706,8 +996,11 @@ namespace BoWeather
 
         private bool ProcessHookMouseEvent(int msg, MSLLHOOKSTRUCT hook)
         {
-            int mouseX = hook.pt.x - Bounds.Left;
-            int mouseY = hook.pt.y - Bounds.Top;
+            Rectangle bounds = _cachedBounds;
+            IntPtr selfHandle = _cachedHandle;
+            int tbTop = _taskbarTop;
+            int mouseX = hook.pt.x - bounds.Left;
+            int mouseY = hook.pt.y - bounds.Top;
 
             if (msg == WM_LBUTTONDOWN)
             {
@@ -735,7 +1028,7 @@ namespace BoWeather
                     IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
                     IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
                     if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
-                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
+                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != selfHandle)
                     {
                         canInteractChristmas = false;
                     }
@@ -763,13 +1056,13 @@ namespace BoWeather
                 }
 
                 // 2. Did the user click on a snow surface?
-                if (IsPointOnSnowSurface(mouseX, mouseY))
+                if (IsPointOnSnowSurface(mouseX, mouseY, bounds))
                 {
                     IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
 
                     // Allow rolling on desktop or taskbar, or on active floating window snow ledge
                     bool canRoll = false;
-                    if (IsDesktopOrTaskbarWindow(wndUnderCursor) || (mouseY >= _taskbarTop - 45 && mouseY <= _taskbarTop + 25))
+                    if (IsDesktopOrTaskbarWindow(wndUnderCursor) || (mouseY >= tbTop - 45 && mouseY <= tbTop + 25))
                     {
                         canRoll = true;
                     }
@@ -806,13 +1099,13 @@ namespace BoWeather
             {
                 if (_isHookInteracting)
                 {
-                    int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
-                    _particleSystem.Snowballs.OnMouseMove(mouseX, mouseY, _windowManager, Bounds.Width, floorY, _particleSystem.SpawnSnowPuff);
+                    int floorY = (tbTop > 100 && tbTop < bounds.Height) ? tbTop : bounds.Height;
+                    _particleSystem.Snowballs.OnMouseMove(mouseX, mouseY, _windowManager, bounds.Width, floorY, _particleSystem.SpawnSnowPuff);
                 }
                 else if (_isChristmasInteracting && _particleSystem.Christmas != null)
                 {
-                    int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
-                    _particleSystem.Christmas.OnMouseMove(mouseX, mouseY, _windowManager, Bounds.Width, floorY, _particleSystem.SpawnSnowPuff);
+                    int floorY = (tbTop > 100 && tbTop < bounds.Height) ? tbTop : bounds.Height;
+                    _particleSystem.Christmas.OnMouseMove(mouseX, mouseY, _windowManager, bounds.Width, floorY, _particleSystem.SpawnSnowPuff);
                 }
             }
             else if (msg == WM_LBUTTONUP)
@@ -820,7 +1113,7 @@ namespace BoWeather
                 if (_isChristmasInteracting && _particleSystem.Christmas != null)
                 {
                     _isChristmasInteracting = false;
-                    int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
+                    int floorY = (tbTop > 100 && tbTop < bounds.Height) ? tbTop : bounds.Height;
                     _particleSystem.Christmas.OnMouseUp(mouseX, mouseY, _windowManager, floorY, _particleSystem.SpawnSnowPuff);
                     IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
                     if (IsDesktopWindow(wndUnderCursor))
@@ -832,7 +1125,7 @@ namespace BoWeather
                 if (_isHookInteracting)
                 {
                     _isHookInteracting = false;
-                    int floorY = (_taskbarTop > 100 && _taskbarTop < Bounds.Height) ? _taskbarTop : Bounds.Height;
+                    int floorY = (tbTop > 100 && tbTop < bounds.Height) ? tbTop : bounds.Height;
                     _particleSystem.Snowballs.OnMouseUp(mouseX, mouseY, _windowManager, floorY, _particleSystem.SpawnSnowPuff);
                     IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
                     if (IsDesktopWindow(wndUnderCursor))
@@ -850,7 +1143,7 @@ namespace BoWeather
                     IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
                     IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
                     if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
-                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
+                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != selfHandle)
                     {
                         canInteractChristmas = false;
                     }
@@ -887,7 +1180,7 @@ namespace BoWeather
                 }
 
                 // Right-click on snow surface
-                if (IsPointOnSnowSurface(mouseX, mouseY))
+                if (IsPointOnSnowSurface(mouseX, mouseY, bounds))
                 {
                     IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
                     if (IsDesktopWindow(wndUnderCursor))
@@ -914,7 +1207,7 @@ namespace BoWeather
                     IntPtr wndUnderCursor = WindowFromPoint(hook.pt);
                     IntPtr rootWnd = GetAncestor(wndUnderCursor, GA_ROOT);
                     if (rootWnd == IntPtr.Zero) rootWnd = wndUnderCursor;
-                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != this.Handle)
+                    if (!IsDesktopOrTaskbarWindow(rootWnd) && rootWnd != selfHandle)
                     {
                         canInteractChristmas = false;
                     }
@@ -935,15 +1228,40 @@ namespace BoWeather
 
         private void RenderLayeredWindow()
         {
-            IntPtr screenDc = GetDC(IntPtr.Zero);
-            IntPtr memDc = CreateCompatibleDC(screenDc);
+            if (_dibHBitmap != IntPtr.Zero && _memDc != IntPtr.Zero)
+            {
+                if (_bufferGraphics != null) _bufferGraphics.Flush();
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                try
+                {
+                    SIZE size = new SIZE { cx = _dibWidth, cy = _dibHeight };
+                    POINT pointSrc = new POINT { x = 0, y = 0 };
+                    POINT pointDst = new POINT { x = Bounds.Left, y = Bounds.Top };
+
+                    BLENDFUNCTION blend = new BLENDFUNCTION();
+                    blend.BlendOp = AC_SRC_OVER;
+                    blend.BlendFlags = 0;
+                    blend.SourceConstantAlpha = 255;
+                    blend.AlphaFormat = AC_SRC_ALPHA;
+
+                    UpdateLayeredWindow(this.Handle, screenDc, ref pointDst, ref size, _memDc, ref pointSrc, 0, ref blend, ULW_ALPHA);
+                }
+                finally
+                {
+                    ReleaseDC(IntPtr.Zero, screenDc);
+                }
+                return;
+            }
+
+            IntPtr fbScreenDc = GetDC(IntPtr.Zero);
+            IntPtr fbMemDc = CreateCompatibleDC(fbScreenDc);
             IntPtr hBitmap = IntPtr.Zero;
             IntPtr oldBitmap = IntPtr.Zero;
 
             try
             {
                 hBitmap = _backBuffer.GetHbitmap(Color.FromArgb(0));
-                oldBitmap = SelectObject(memDc, hBitmap);
+                oldBitmap = SelectObject(fbMemDc, hBitmap);
 
                 SIZE size = new SIZE { cx = _backBuffer.Width, cy = _backBuffer.Height };
                 POINT pointSrc = new POINT { x = 0, y = 0 };
@@ -955,14 +1273,14 @@ namespace BoWeather
                 blend.SourceConstantAlpha = 255;
                 blend.AlphaFormat = AC_SRC_ALPHA;
 
-                UpdateLayeredWindow(this.Handle, screenDc, ref pointDst, ref size, memDc, ref pointSrc, 0, ref blend, ULW_ALPHA);
+                UpdateLayeredWindow(this.Handle, fbScreenDc, ref pointDst, ref size, fbMemDc, ref pointSrc, 0, ref blend, ULW_ALPHA);
             }
             finally
             {
-                if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
+                if (oldBitmap != IntPtr.Zero) SelectObject(fbMemDc, oldBitmap);
                 if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
-                DeleteDC(memDc);
-                ReleaseDC(IntPtr.Zero, screenDc);
+                DeleteDC(fbMemDc);
+                ReleaseDC(IntPtr.Zero, fbScreenDc);
             }
         }
 
@@ -977,6 +1295,7 @@ namespace BoWeather
                     {
                         _particleSystem.SnowplowSummoned -= OnPrimarySnowplowSummoned;
                     }
+                    StopMouseHookThread();
                     DisposeSecondaryOverlays();
                 }
                 if (_mouseHook != IntPtr.Zero)
@@ -997,8 +1316,7 @@ namespace BoWeather
                     _renderTimer.Stop();
                     _renderTimer.Dispose();
                 }
-                if (_bufferGraphics != null) _bufferGraphics.Dispose();
-                if (_backBuffer != null) _backBuffer.Dispose();
+                DisposeBuffers();
             }
             base.Dispose(disposing);
         }
