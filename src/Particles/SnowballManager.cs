@@ -29,6 +29,9 @@ namespace BoWeather.Particles
         public float Alpha;
         public bool IsMelting;
 
+        /// <summary>Accessories chosen in the right-click panel (used once the ball is a full snowman).</summary>
+        public SnowmanLook Look = new SnowmanLook();
+
         public Snowball(float x, float y, float radius)
         {
             X = x;
@@ -116,7 +119,12 @@ namespace BoWeather.Particles
 
         public List<Snowball> Snowballs { get { return _snowballs; } }
         public int Count { get { return _snowballs.Count + _debrisList.Count; } }
-        public ChristmasManager Christmas { get; set; }
+
+        /// <summary>True if this manager currently owns the given snowball (used by the snowman panel).</summary>
+        public bool Contains(Snowball b)
+        {
+            return b != null && _snowballs.Contains(b);
+        }
 
         public void Clear()
         {
@@ -164,6 +172,45 @@ namespace BoWeather.Particles
             b.GrabOffsetY = mouseY - b.Y;
             b.Vx = 0f;
             b.Vy = 0f;
+            _prevMouseX = (int)mouseX;
+            _prevMouseY = (int)mouseY;
+        }
+
+        /// <summary>The snowball/snowman currently being dragged, or null.</summary>
+        public Snowball DraggedBall { get { return _draggedBall; } }
+
+        /// <summary>
+        /// Removes the dragged ball from this manager so another monitor's overlay can adopt it.
+        /// The ball keeps its grab offset, size and snowman parts.
+        /// </summary>
+        public Snowball DetachDraggedBall()
+        {
+            Snowball b = _draggedBall;
+            if (b == null) return null;
+            _snowballs.Remove(b);
+            _draggedBall = null;
+            _prevMouseX = -1;
+            _prevMouseY = -1;
+            return b;
+        }
+
+        /// <summary>
+        /// Takes over a ball that is being dragged in from another monitor and continues the drag here.
+        /// mouseX/mouseY are in this overlay's local coordinates.
+        /// </summary>
+        public void AdoptDraggedBall(Snowball b, float mouseX, float mouseY)
+        {
+            if (b == null) return;
+            if (!_snowballs.Contains(b)) _snowballs.Add(b);
+            _draggedBall = b;
+            _rollingBall = null;
+            _isCandidateRolling = false;
+            b.IsGrabbed = true;
+            b.IsFalling = false;
+            b.IsRolling = false;
+            b.AttachedWindow = IntPtr.Zero;
+            b.X = mouseX - b.GrabOffsetX;
+            b.Y = mouseY - b.GrabOffsetY;
             _prevMouseX = (int)mouseX;
             _prevMouseY = (int)mouseY;
         }
@@ -254,7 +301,8 @@ namespace BoWeather.Particles
                 float y2 = b.Y - b.BaseRadius - b.TorsoRadius + overlap12;
                 float y3 = y2 - b.TorsoRadius - b.HeadRadius + overlap23;
 
-                // Flying Carrot Nose
+                // Flying Carrot Nose (only if this snowman is wearing one)
+                if (b.Look == null || b.Look.Nose == "carrot")
                 _debrisList.Add(new ShatterDebris
                 {
                     Kind = DebrisKind.CarrotNose,
@@ -270,8 +318,8 @@ namespace BoWeather.Particles
                     Decay = 0.018f
                 });
 
-                // Flying Santa Hat
-                if (Christmas != null && Christmas.ShowSantaHat)
+                // Flying Santa Hat (only if this snowman is wearing one)
+                if (b.Look != null && b.Look.Hat == "santa")
                 {
                     _debrisList.Add(new ShatterDebris
                     {
@@ -1081,279 +1129,13 @@ namespace BoWeather.Particles
 
         private void DrawSnowballSphere(Graphics g, float cx, float cy, float radius, float angle, float alpha = 1.0f)
         {
-            if (radius <= 2f) return;
-            alpha = Math.Max(0f, Math.Min(1f, alpha));
-            if (alpha <= 0.01f) return;
-
-            RectangleF rect = new RectangleF(cx - radius, cy - radius, radius * 2f, radius * 2f);
-
-            // 1. Soft contact shadow under the sphere (proportional to ball size)
-            float shadowW = radius * 1.7f;
-            float shadowH = Math.Max(4f, radius * 0.30f);
-            using (SolidBrush shadowBrush = new SolidBrush(Color.FromArgb((int)(40 * alpha), 15, 30, 50)))
-            {
-                g.FillEllipse(shadowBrush, cx - shadowW * 0.5f, cy + radius - shadowH * 0.5f, shadowW, shadowH);
-            }
-
-            // 2. Volumetric 3D gradient sphere (KoiArt / Snowy aesthetic)
-            using (GraphicsPath spherePath = new GraphicsPath())
-            {
-                spherePath.AddEllipse(rect);
-                using (LinearGradientBrush grad = new LinearGradientBrush(
-                    new PointF(cx - radius * 0.65f, cy - radius * 0.65f),
-                    new PointF(cx + radius * 0.65f, cy + radius * 0.65f),
-                    Color.FromArgb((int)(255 * alpha), 255, 255, 255),
-                    Color.FromArgb((int)(255 * alpha), 218, 232, 246)))
-                {
-                    g.FillPath(grad, spherePath);
-                }
-
-                // 3. Specular gloss highlight on top-left
-                float hlRadius = radius * 0.45f;
-                float hlX = cx - radius * 0.30f;
-                float hlY = cy - radius * 0.30f;
-                using (SolidBrush hlBrush = new SolidBrush(Color.FromArgb((int)(180 * alpha), 255, 255, 255)))
-                {
-                    g.FillEllipse(hlBrush, hlX - hlRadius, hlY - hlRadius, hlRadius * 2f, hlRadius * 2f);
-                }
-
-                // 4. Subtle cool rim outline
-                using (Pen rimPen = new Pen(Color.FromArgb((int)(55 * alpha), 135, 165, 195), 1.0f))
-                {
-                    g.DrawEllipse(rimPen, rect);
-                }
-            }
+            SnowmanRenderer.DrawSphere(g, cx, cy, radius, alpha, true);
         }
 
         private void DrawFullSnowman(Graphics g, Snowball s)
         {
-            float alpha = Math.Max(0f, Math.Min(1f, s.Alpha));
-            if (alpha <= 0.01f) return;
-
-            float r1 = s.BaseRadius;
-            float r2 = s.TorsoRadius;
-            float r3 = s.HeadRadius;
-            float y1 = s.Y;
-            float overlap12 = Math.Max(2f, Math.Min(r1, r2) * 0.18f);
-            float overlap23 = Math.Max(2f, Math.Min(r2, r3) * 0.18f);
-            float y2 = y1 - r1 - r2 + overlap12;
-            float y3 = y2 - r2 - r3 + overlap23;
-
-            // 1. Wooden Twig Arms (branching from Torso sides, dynamically scaled to torso size)
-            float armPenW = Math.Max(1.6f, r2 * 0.10f);
-            using (Pen armPen = new Pen(Color.FromArgb((int)(255 * alpha), 95, 65, 45), armPenW))
-            {
-                armPen.StartCap = LineCap.Round;
-                armPen.EndCap = LineCap.Round;
-
-                float armLen = r2 * 0.85f;
-                float forkLen = armLen * 0.45f;
-
-                // Left arm
-                float lStartX = s.X - r2 + r2 * 0.12f;
-                float lStartY = y2 - r2 * 0.10f;
-                float lEndX = s.X - r2 - armLen;
-                float lEndY = y2 - armLen * 0.45f;
-                g.DrawLine(armPen, lStartX, lStartY, lEndX, lEndY);
-
-                float lForkX = s.X - r2 - armLen * 0.50f;
-                float lForkY = y2 - armLen * 0.25f;
-                g.DrawLine(armPen, lForkX, lForkY, lForkX - forkLen * 0.5f, lForkY - forkLen * 0.75f);
-
-                // Right arm
-                float rStartX = s.X + r2 - r2 * 0.12f;
-                float rStartY = y2 - r2 * 0.10f;
-                float rEndX = s.X + r2 + armLen;
-                float rEndY = y2 - armLen * 0.45f;
-                g.DrawLine(armPen, rStartX, rStartY, rEndX, rEndY);
-
-                float rForkX = s.X + r2 + armLen * 0.50f;
-                float rForkY = y2 - armLen * 0.25f;
-                g.DrawLine(armPen, rForkX, rForkY, rForkX + forkLen * 0.5f, rForkY - forkLen * 0.75f);
-            }
-
-            // 2. Three Snow Spheres (Base, Torso, Head)
-            DrawSnowballSphere(g, s.X, y1, r1, 0f, alpha);
-            DrawSnowballSphere(g, s.X, y2, r2, 0f, alpha);
-            DrawSnowballSphere(g, s.X, y3, r3, 0f, alpha);
-
-            // 3. Festive Red Scarf (between Head and Torso)
-            float neckY = y3 + r3 - overlap23 * 0.4f;
-            float collarW = Math.Min(r3 * 2.2f, (r2 + r3) * 1.15f);
-            float collarH = Math.Max(4f, Math.Min(r2, r3) * 0.42f);
-            using (SolidBrush scarfBrush = new SolidBrush(Color.FromArgb((int)(255 * alpha), 230, 42, 42)))
-            {
-                // Collar ellipse around neck
-                g.FillEllipse(scarfBrush, s.X - collarW * 0.5f, neckY - collarH * 0.45f, collarW, collarH);
-
-                // Hanging tail over torso
-                float tailW = Math.Max(4f, Math.Min(r2, r3) * 0.32f);
-                float tailL = Math.Min(r2 * 0.95f, r3 * 1.25f);
-                PointF[] tail = new PointF[]
-                {
-                    new PointF(s.X + r3 * 0.10f, neckY),
-                    new PointF(s.X + r3 * 0.10f + tailW, neckY),
-                    new PointF(s.X + r3 * 0.10f + tailW * 0.88f, neckY + tailL),
-                    new PointF(s.X + r3 * 0.10f, neckY + tailL)
-                };
-                g.FillPolygon(scarfBrush, tail);
-
-                // Scarf white fringe lines at bottom of tail
-                float fringePenW = Math.Max(1.0f, r3 * 0.08f);
-                using (Pen fringePen = new Pen(Color.FromArgb((int)(255 * alpha), 255, 255, 255), fringePenW))
-                {
-                    float tailBot = neckY + tailL;
-                    float fringeH = Math.Max(2f, r3 * 0.15f);
-                    float fStep = tailW * 0.28f;
-                    g.DrawLine(fringePen, s.X + r3 * 0.10f + fStep * 0.5f, tailBot - fringeH * 0.5f, s.X + r3 * 0.10f + fStep * 0.5f, tailBot + fringeH * 0.5f);
-                    g.DrawLine(fringePen, s.X + r3 * 0.10f + fStep * 1.5f, tailBot - fringeH * 0.5f, s.X + r3 * 0.10f + fStep * 1.5f, tailBot + fringeH * 0.5f);
-                    g.DrawLine(fringePen, s.X + r3 * 0.10f + fStep * 2.5f, tailBot - fringeH * 0.5f, s.X + r3 * 0.10f + fStep * 2.5f, tailBot + fringeH * 0.5f);
-                }
-            }
-
-            // 4. Coal Buttons down Torso
-            float btnRadius = Math.Max(1.6f, r2 * 0.11f);
-            using (SolidBrush coalBrush = new SolidBrush(Color.FromArgb((int)(255 * alpha), 35, 40, 45)))
-            using (SolidBrush gleamBrush = new SolidBrush(Color.FromArgb((int)(255 * alpha), 255, 255, 255)))
-            {
-                float[] btnOffsets = new float[] { -r2 * 0.22f, r2 * 0.16f, r2 * 0.54f };
-                for (int b = 0; b < btnOffsets.Length; b++)
-                {
-                    float by = y2 + btnOffsets[b];
-                    g.FillEllipse(coalBrush, s.X - btnRadius, by - btnRadius, btnRadius * 2f, btnRadius * 2f);
-                    g.FillEllipse(gleamBrush, s.X - btnRadius * 0.45f, by - btnRadius * 0.65f, btnRadius * 0.65f, btnRadius * 0.65f);
-                }
-
-                // 5. Face (Eyes, Smile)
-                float eyeDist = r3 * 0.35f;
-                float eyeRadius = Math.Max(1.4f, r3 * 0.15f);
-                float eyeY = y3 - r3 * 0.12f;
-
-                // Left eye
-                g.FillEllipse(coalBrush, s.X - eyeDist - eyeRadius, eyeY - eyeRadius, eyeRadius * 2f, eyeRadius * 2f);
-                g.FillEllipse(gleamBrush, s.X - eyeDist - eyeRadius * 0.45f, eyeY - eyeRadius * 0.65f, eyeRadius * 0.65f, eyeRadius * 0.65f);
-
-                // Right eye
-                g.FillEllipse(coalBrush, s.X + eyeDist - eyeRadius, eyeY - eyeRadius, eyeRadius * 2f, eyeRadius * 2f);
-                g.FillEllipse(gleamBrush, s.X + eyeDist - eyeRadius * 0.45f, eyeY - eyeRadius * 0.65f, eyeRadius * 0.65f, eyeRadius * 0.65f);
-
-                // Smile dots
-                float smileRadius = Math.Max(1.0f, r3 * 0.07f);
-                float smSpread = r3 * 0.45f;
-                float smBaseY = y3 + r3 * 0.36f;
-                float[] smXRel = new float[] { -smSpread, -smSpread * 0.38f, smSpread * 0.38f, smSpread };
-                float[] smYRel = new float[] { -r3 * 0.08f, 0f, 0f, -r3 * 0.08f };
-                for (int sm = 0; sm < 4; sm++)
-                {
-                    g.FillEllipse(coalBrush, s.X + smXRel[sm] - smileRadius, smBaseY + smYRel[sm] - smileRadius, smileRadius * 2f, smileRadius * 2f);
-                }
-            }
-
-            // 6. Bright Orange Carrot Nose (pointing right)
-            float carrotH = Math.Max(2.4f, r3 * 0.24f);
-            float carrotL = Math.Max(6f, r3 * 0.72f);
-            float noseX = s.X - r3 * 0.05f;
-            float noseY = y3 + r3 * 0.06f;
-            using (SolidBrush carrotBrush = new SolidBrush(Color.FromArgb((int)(255 * alpha), 255, 115, 0)))
-            {
-                PointF[] nose = new PointF[]
-                {
-                    new PointF(noseX, noseY - carrotH * 0.5f),
-                    new PointF(noseX, noseY + carrotH * 0.5f),
-                    new PointF(noseX + carrotL, noseY + carrotH * 0.08f)
-                };
-                g.FillPolygon(carrotBrush, nose);
-            }
-
-            // 7. Cozy Red Santa Hat (Optional Christmas Accessory)
-            if (Christmas != null && Christmas.ShowSantaHat)
-            {
-                float brimW = r3 * 1.55f;
-                float brimH = Math.Max(5f, r3 * 0.36f);
-                float brimY = y3 - r3 * 0.82f;
-
-                // Red velvet cap body gracefully folding over to the right
-                float tipX = s.X + r3 * 1.15f;
-                float tipY = brimY - r3 * 0.25f;
-
-                using (GraphicsPath hatPath = new GraphicsPath())
-                {
-                    // Left curve up to peak
-                    hatPath.AddBezier(
-                        new PointF(s.X - brimW * 0.44f, brimY - 2f),
-                        new PointF(s.X - brimW * 0.48f, brimY - r3 * 0.85f),
-                        new PointF(s.X - r3 * 0.35f, brimY - r3 * 1.55f),
-                        new PointF(s.X - r3 * 0.05f, brimY - r3 * 1.55f)
-                    );
-
-                    // Right curve drooping down to tip
-                    hatPath.AddBezier(
-                        new PointF(s.X - r3 * 0.05f, brimY - r3 * 1.55f),
-                        new PointF(s.X + r3 * 0.55f, brimY - r3 * 1.55f),
-                        new PointF(tipX + 8f, brimY - r3 * 0.95f),
-                        new PointF(tipX, tipY)
-                    );
-
-                    // Inner fold curve going back to right base of brim
-                    hatPath.AddBezier(
-                        new PointF(tipX, tipY),
-                        new PointF(tipX - 10f, tipY - 16f),
-                        new PointF(s.X + r3 * 0.65f, brimY - r3 * 0.85f),
-                        new PointF(s.X + brimW * 0.44f, brimY - 2f)
-                    );
-                    hatPath.CloseFigure();
-
-                    RectangleF hatBounds = hatPath.GetBounds();
-                    using (LinearGradientBrush hatGrad = new LinearGradientBrush(
-                        new PointF(hatBounds.Left, hatBounds.Top),
-                        new PointF(hatBounds.Right, hatBounds.Bottom),
-                        Color.FromArgb((int)(255 * alpha), 235, 45, 55),
-                        Color.FromArgb((int)(255 * alpha), 170, 20, 25)))
-                    {
-                        g.FillPath(hatGrad, hatPath);
-                    }
-                }
-
-                // Highlight along hat fold
-                using (GraphicsPath hlPath = new GraphicsPath())
-                {
-                    hlPath.AddBezier(
-                        new PointF(s.X - brimW * 0.38f, brimY - 6f),
-                        new PointF(s.X - brimW * 0.40f, brimY - r3 * 0.8f),
-                        new PointF(s.X - r3 * 0.25f, brimY - r3 * 1.40f),
-                        new PointF(s.X - r3 * 0.05f, brimY - r3 * 1.40f)
-                    );
-                    using (Pen hlPen = new Pen(Color.FromArgb((int)(65 * alpha), 255, 255, 255), Math.Max(2f, r3 * 0.08f)))
-                    {
-                        g.DrawPath(hlPen, hlPath);
-                    }
-                }
-
-                // White plush brim (curved rounded rectangle)
-                RectangleF brimRect = new RectangleF(s.X - brimW * 0.5f, brimY - brimH * 0.5f, brimW, brimH);
-                using (GraphicsPath brimPath = VectorIcons.CreateRoundedRect(brimRect, brimH * 0.5f))
-                using (LinearGradientBrush brimGrad = new LinearGradientBrush(
-                    new PointF(s.X, brimY - brimH * 0.5f),
-                    new PointF(s.X, brimY + brimH * 0.5f),
-                    Color.FromArgb((int)(255 * alpha), 255, 255, 255),
-                    Color.FromArgb((int)(255 * alpha), 225, 230, 240)))
-                {
-                    g.FillPath(brimGrad, brimPath);
-                }
-
-                // White fluffy pom-pom at tip
-                float pomR = Math.Max(4f, r3 * 0.32f);
-                using (LinearGradientBrush pomBrush = new LinearGradientBrush(
-                    new PointF(tipX - pomR, tipY - pomR),
-                    new PointF(tipX + pomR, tipY + pomR),
-                    Color.FromArgb((int)(255 * alpha), 255, 255, 255),
-                    Color.FromArgb((int)(255 * alpha), 215, 222, 235)))
-                using (Pen pomPen = new Pen(Color.FromArgb((int)(50 * alpha), 180, 190, 200), 1f))
-                {
-                    g.FillEllipse(pomBrush, tipX - pomR, tipY - pomR, pomR * 2f, pomR * 2f);
-                    g.DrawEllipse(pomPen, tipX - pomR, tipY - pomR, pomR * 2f, pomR * 2f);
-                }
-            }
+            // Plain by default; accessories come from this snowman's own look (right-click panel)
+            SnowmanRenderer.DrawFigure(g, s.Look, s.X, s.Y, s.BaseRadius, s.TorsoRadius, s.HeadRadius, s.Alpha, true);
         }
     }
 }

@@ -20,10 +20,10 @@ namespace BoWeather
         private Rectangle _heroCardRect;
         private Rectangle _btnPlantRect;
 
-        // Grid of 16 Tiles (4x4)
+        // Grid of 20 Tiles (4x5)
         private const int COLS = 4;
-        private const int ROWS = 4;
-        private const int TOTAL_TILES = 16;
+        private const int ROWS = 5;
+        private const int TOTAL_TILES = 20;
         private Rectangle[] _tileRects = new Rectangle[TOTAL_TILES];
 
         private readonly string[] _tileIds = new string[]
@@ -31,7 +31,8 @@ namespace BoWeather
             "lights", "candle", "redbauble", "goldbauble",
             "star", "wreath", "stocking", "candycane",
             "gift", "bells", "gingerbread", "holly",
-            "santahat", "snowglobe", "cocoa", "boat"
+            "santahat", "snowglobe", "cocoa", "boat",
+            "snowman", "reindeer", "snowflake", "lantern"
         };
 
         private readonly string[] _tileLabelsEn = new string[]
@@ -39,7 +40,8 @@ namespace BoWeather
             "Lights", "Candle", "Red bauble", "Gold bauble",
             "Star", "Wreath", "Stocking", "Candy cane",
             "Gift", "Bells", "Gingerbread", "Holly",
-            "Santa hat", "Snow globe", "Cocoa", "Boat"
+            "Santa hat", "Snow globe", "Cocoa", "Boat",
+            "Snowman", "Reindeer", "Snowflake", "Lantern"
         };
 
         private readonly string[] _tileLabelsId = new string[]
@@ -47,7 +49,8 @@ namespace BoWeather
             "Lampu", "Lilin", "Bola Merah", "Bola Emas",
             "Bintang", "Karangan", "Kaus Kaki", "Permen",
             "Kado", "Lonceng", "Kue Jahe", "Daun Holly",
-            "Topi Santa", "Bola Salju", "Cokelat", "Perahu"
+            "Topi Santa", "Bola Salju", "Cokelat", "Perahu",
+            "Manusia Salju", "Rusa", "Kepingan Salju", "Lentera"
         };
 
         // Gift color cycler
@@ -106,7 +109,7 @@ namespace BoWeather
             StartPosition = FormStartPosition.Manual;
             DoubleBuffered = true;
 
-            Size = new Size(440, 640);
+            Size = new Size(440, 668);
             BackColor = _isDarkMode ? Color.FromArgb(18, 22, 34) : Color.FromArgb(245, 249, 255);
             Opacity = 0.96;
 
@@ -158,7 +161,7 @@ namespace BoWeather
             int btnH = 34;
             _btnPlantRect = new Rectangle(_heroCardRect.Right - btnW - 12, _heroCardRect.Y + (_heroCardRect.Height - btnH) / 2, btnW, btnH);
 
-            // 3. Grid of 16 Tiles (4x4)
+            // 3. Grid of 20 Tiles (4x5)
             int gridY = _heroCardRect.Bottom + 12;
             int tileW = 94;
             int tileH = 84;
@@ -325,7 +328,7 @@ namespace BoWeather
                 g.DrawString(addText, _btnFont, pbt, _btnPlantRect, csf);
             }
 
-            // 4. Grid of 16 Tiles (4x4)
+            // 4. Grid of 20 Tiles (4x5)
             string[] activeLabels = _isIndonesian ? _tileLabelsId : _tileLabelsEn;
             for (int i = 0; i < TOTAL_TILES; i++)
             {
@@ -349,7 +352,8 @@ namespace BoWeather
                 // 3D Tile Icon in upper area
                 float iconCx = tr.X + tr.Width * 0.5f;
                 float iconCy = tr.Y + 33;
-                if (!ChristmasAssets.DrawIcon(g, id, iconCx, iconCy, 52f, 48f))
+                if (!ChristmasVectorDecor.Draw(g, id, iconCx, iconCy, 56f, 52f, -1f) &&
+                    !ChristmasAssets.DrawIcon(g, id, iconCx, iconCy, 52f, 48f))
                 {
                     Draw3DIcon(g, id, iconCx, iconCy);
                 }
@@ -1186,7 +1190,7 @@ namespace BoWeather
                     break;
 
                 default:
-                    // Any general ornament (candle, redbauble, goldbauble, wreath, stocking, candycane, bells, gingerbread, holly, santahat, snowglobe, cocoa, boat)
+                    // Any general ornament (candle, redbauble, goldbauble, wreath, stocking, candycane, bells, gingerbread, holly, santahat, snowglobe, cocoa, boat, snowman, reindeer, snowflake, lantern)
                     float ox = screen.Left + screen.Width * 0.40f + rndOffset;
                     float oy = screen.Top + screen.Height * 0.48f + ((_mgr.Ornaments.Count * 22f) % (screen.Height * 0.22f));
                     _mgr.AddOrnament(id, ox, oy);

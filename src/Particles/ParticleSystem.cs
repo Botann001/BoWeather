@@ -149,11 +149,9 @@ namespace BoWeather.Particles
         {
             _screenWidth = screenWidth;
             _screenHeight = screenHeight;
-            if (enableChristmas)
-            {
-                _christmasManager = new ChristmasManager();
-            }
-            _snowballManager.Christmas = _christmasManager;
+            // Every monitor gets a ChristmasManager so decorations can live on any screen.
+            // Only the primary loads the settings file; it hands secondary monitors their items.
+            _christmasManager = new ChristmasManager(enableChristmas);
             RebuildParticles();
         }
 

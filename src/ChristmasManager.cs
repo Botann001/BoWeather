@@ -141,7 +141,9 @@ namespace BoWeather
                 float t = (float)b / bulbCount;
                 PointF pt = GetBezierPoint(t);
                 Color bulbCol = BulbPalette[(b - 1) % BulbPalette.Length];
-                float pulse = (float)(0.90 + 0.10 * Math.Sin(animTick * 1.6f + b * 1.15f));
+                // Twinkle: each bulb fades between dim and full brightness on its own offset phase
+                float wave = (float)(0.5 + 0.5 * Math.Sin(animTick * 2.2f + b * 2.4f));
+                float pulse = 0.18f + 0.82f * wave * wave * (3f - 2f * wave);
                 DrawBulb(g, pt, bulbCol, pulse, isDarkMode);
             }
 
@@ -193,17 +195,22 @@ namespace BoWeather
             float bh = 11.4f;
             float bx = anchor.X - bw * 0.5f;
             float by = anchor.Y + 2.8f;
+            // pulse 0..1: dim (unlit glass) -> fully lit
+            float lit = Math.Max(0f, Math.Min(1f, pulse));
+            float dimF = 0.42f + 0.58f * lit;
+            Color baseColor = Color.FromArgb(255, (int)(color.R * dimF), (int)(color.G * dimF), (int)(color.B * dimF));
+            int boost = (int)(30 + 80 * lit);
             Color brightColor = Color.FromArgb(255,
-                Math.Min(255, color.R + 100), Math.Min(255, color.G + 100), Math.Min(255, color.B + 100));
+                Math.Min(255, baseColor.R + boost), Math.Min(255, baseColor.G + boost), Math.Min(255, baseColor.B + boost));
             using (LinearGradientBrush fill = new LinearGradientBrush(
-                new PointF(bx, by), new PointF(bx + bw, by + bh), brightColor, color))
+                new PointF(bx, by), new PointF(bx + bw, by + bh), brightColor, baseColor))
             {
                 g.FillEllipse(fill, bx, by, bw, bh);
             }
 
             // Soft bright white-gold inner core & specular gleam
             using (SolidBrush core = new SolidBrush(Color.FromArgb((int)(160 * pulse), 255, 255, 240)))
-            using (SolidBrush glint = new SolidBrush(Color.FromArgb((int)(230 * pulse), 255, 255, 255)))
+            using (SolidBrush glint = new SolidBrush(Color.FromArgb((int)(110 + 120 * lit), 255, 255, 255)))
             {
                 g.FillEllipse(core, anchor.X - 2.4f, centerY - 2.0f, 4.8f, 4.8f);
                 g.FillEllipse(glint, anchor.X - 2.5f, by + 1.5f, 2.2f, 2.8f);
@@ -282,8 +289,8 @@ namespace BoWeather
             // Warm velvety golden aura behind the star
             ChristmasAssets.DrawSoftGlow(g, X, Y, size * 0.72f, Color.FromArgb(255, 215, 45), (int)(110 * twinkle));
 
-            // Draw crisp 3D star asset
-            if (!ChristmasAssets.DrawIcon(g, "star", X, Y, size, size))
+            // Draw vector star (same style as the picker icon)
+            if (!ChristmasVectorDecor.Draw(g, "star", X, Y, size, size, animTick))
             {
                 float rOut = Size * Scale * 0.5f;
                 float rIn = rOut * 0.42f;
@@ -712,9 +719,6 @@ namespace BoWeather
 
             float w = Width * Scale;
             float h = Height * Scale;
-            float left = X - w * 0.5f;
-            float top = Y - h;
-
             // 1. Soft contact shadow under the gift box
             float shadowW = w * 1.18f;
             float shadowH = Math.Max(4f, h * 0.22f);
@@ -723,116 +727,10 @@ namespace BoWeather
                 g.FillEllipse(shadowBrush, X - shadowW * 0.5f, Y - shadowH * 0.45f, shadowW, shadowH);
             }
 
-            // Use crisp cleaned 3D asset for classic Red+Gold box when fully opaque
-            if (alpha > 0.92f && BoxColor.R > 200 && BoxColor.G < 80 && ChristmasAssets.DrawIcon(g, "gift", X, Y - h * 0.5f, w * 1.12f, h * 1.12f))
-            {
-                if (IsHovered || HoverDelete)
-                {
-                    RectangleF delRect = GetDeleteButtonBounds();
-                    ChristmasManager.DrawDeleteButton(g, delRect.X + delRect.Width * 0.5f, delRect.Y + delRect.Height * 0.5f, HoverDelete);
-                }
-                return;
-            }
+            // 2. Gift box in this gift's own box/ribbon colours (same vector style as the picker icon)
+            ChristmasVectorDecor.DrawGift(g, X, Y - h * 0.5f, w * 1.12f, h * 1.12f, BoxColor, RibbonColor, alpha);
 
-            // 2. Main Gift Box Body (with 3D gradient shading)
-            float lidH = 8f * Scale;
-            RectangleF bodyRect = new RectangleF(left + 2f, top + lidH, w - 4f, h - lidH);
-            using (GraphicsPath bp = VectorIcons.CreateRoundedRect(bodyRect, 3f))
-            {
-                Color darkBox = Color.FromArgb(
-                    (int)(BoxColor.R * 0.72f),
-                    (int)(BoxColor.G * 0.72f),
-                    (int)(BoxColor.B * 0.72f));
-
-                using (LinearGradientBrush bodyGrad = new LinearGradientBrush(
-                    new PointF(left, top + lidH),
-                    new PointF(left + w, top + h),
-                    Color.FromArgb((int)(255 * alpha), BoxColor),
-                    Color.FromArgb((int)(255 * alpha), darkBox)))
-                {
-                    g.FillPath(bodyGrad, bp);
-                }
-                using (Pen bodyPen = new Pen(Color.FromArgb((int)(80 * alpha), 0, 0, 0), 1f))
-                {
-                    g.DrawPath(bodyPen, bp);
-                }
-            }
-
-            // 3. Overhanging Lid on top
-            RectangleF lidRect = new RectangleF(left, top, w, lidH + 2f);
-            using (GraphicsPath lp = VectorIcons.CreateRoundedRect(lidRect, 3f))
-            {
-                Color lightBox = Color.FromArgb(
-                    Math.Min(255, (int)(BoxColor.R * 1.18f)),
-                    Math.Min(255, (int)(BoxColor.G * 1.18f)),
-                    Math.Min(255, (int)(BoxColor.B * 1.18f)));
-
-                using (LinearGradientBrush lidGrad = new LinearGradientBrush(
-                    new PointF(left, top),
-                    new PointF(left, top + lidH + 2f),
-                    Color.FromArgb((int)(255 * alpha), lightBox),
-                    Color.FromArgb((int)(255 * alpha), BoxColor)))
-                {
-                    g.FillPath(lidGrad, lp);
-                }
-                using (Pen lidPen = new Pen(Color.FromArgb((int)(90 * alpha), 0, 0, 0), 1f))
-                {
-                    g.DrawPath(lidPen, lp);
-                }
-            }
-
-            // 4. Crossed Ribbons (Vertical & Horizontal)
-            float ribbonW = Math.Max(5f, w * 0.17f);
-            float ribbonX = X - ribbonW * 0.5f;
-
-            Color lightRibbon = Color.FromArgb(
-                Math.Min(255, (int)(RibbonColor.R * 1.25f)),
-                Math.Min(255, (int)(RibbonColor.G * 1.25f)),
-                Math.Min(255, (int)(RibbonColor.B * 1.25f)));
-
-            using (LinearGradientBrush ribGrad = new LinearGradientBrush(
-                new PointF(ribbonX, top),
-                new PointF(ribbonX + ribbonW, top),
-                Color.FromArgb((int)(255 * alpha), lightRibbon),
-                Color.FromArgb((int)(255 * alpha), RibbonColor)))
-            using (Pen ribPen = new Pen(Color.FromArgb((int)(70 * alpha), 60, 40, 10), 1f))
-            {
-                RectangleF vertRib = new RectangleF(ribbonX, top, ribbonW, h);
-                g.FillRectangle(ribGrad, vertRib);
-                g.DrawRectangle(ribPen, vertRib.X, vertRib.Y, vertRib.Width, vertRib.Height);
-
-                float horizH = ribbonW * 0.85f;
-                float horizY = top + lidH + (h - lidH) * 0.45f - horizH * 0.5f;
-                RectangleF horizRib = new RectangleF(left + 2f, horizY, w - 4f, horizH);
-                g.FillRectangle(ribGrad, horizRib);
-                g.DrawRectangle(ribPen, horizRib.X, horizRib.Y, horizRib.Width, horizRib.Height);
-            }
-
-            // 5. Tied Ribbon Bow on top
-            float bowCx = X;
-            float bowCy = top + 1f;
-            float loopW = w * 0.28f;
-            float loopH = h * 0.32f;
-
-            using (SolidBrush bowBrush = new SolidBrush(Color.FromArgb((int)(255 * alpha), RibbonColor)))
-            using (Pen bowPen = new Pen(Color.FromArgb((int)(110 * alpha), 50, 30, 10), 1f))
-            {
-                GraphicsPath leftLoop = new GraphicsPath();
-                leftLoop.AddEllipse(bowCx - loopW * 1.05f, bowCy - loopH * 0.85f, loopW, loopH);
-                g.FillPath(bowBrush, leftLoop);
-                g.DrawPath(bowPen, leftLoop);
-
-                GraphicsPath rightLoop = new GraphicsPath();
-                rightLoop.AddEllipse(bowCx + loopW * 0.05f, bowCy - loopH * 0.85f, loopW, loopH);
-                g.FillPath(bowBrush, rightLoop);
-                g.DrawPath(bowPen, rightLoop);
-
-                float knotR = loopW * 0.38f;
-                g.FillEllipse(bowBrush, bowCx - knotR, bowCy - knotR * 0.8f, knotR * 2f, knotR * 1.6f);
-                g.DrawEllipse(bowPen, bowCx - knotR, bowCy - knotR * 0.8f, knotR * 2f, knotR * 1.6f);
-            }
-
-            // 6. Delete Button (X) on hover
+            // 3. Delete Button (X) on hover
             if (IsHovered || HoverDelete)
             {
                 RectangleF delRect = GetDeleteButtonBounds();
@@ -876,6 +774,10 @@ namespace BoWeather
             else if (type == "redbauble" || type == "goldbauble") { Width = 56f; Height = 64f; }
             else if (type == "star") { Width = 64f; Height = 64f; }
             else if (type == "gift") { Width = 58f; Height = 58f; }
+            else if (type == "snowman") { Width = 62f; Height = 68f; }
+            else if (type == "reindeer") { Width = 64f; Height = 62f; }
+            else if (type == "snowflake") { Width = 60f; Height = 60f; }
+            else if (type == "lantern") { Width = 54f; Height = 66f; }
             else { Width = 58f; Height = 58f; }
         }
 
@@ -901,7 +803,7 @@ namespace BoWeather
             float cy = Y - h * 0.5f;
 
             // Subtle contact shadow flush beneath grounded items
-            if (Type == "candle" || Type == "snowglobe" || Type == "cocoa" || Type == "boat" || Type == "santahat" || Type == "gingerbread")
+            if (Type == "candle" || Type == "snowglobe" || Type == "cocoa" || Type == "boat" || Type == "santahat" || Type == "gingerbread" || Type == "snowman" || Type == "lantern")
             {
                 float sw = w * 0.72f;
                 float sh = 7f * Scale;
@@ -924,6 +826,9 @@ namespace BoWeather
 
         private static void DrawOrnamentGraphic(Graphics g, string type, float cx, float cy, float w, float h, float animTick)
         {
+            // Vector decorations (animated, sharp at any scale) take priority over PNG assets
+            if (ChristmasVectorDecor.Draw(g, type, cx, cy, w, h, animTick)) return;
+
             if (ChristmasAssets.DrawIcon(g, type, cx, cy, w, h))
             {
                 // Layer live subtle animations on top of the 3D assets!
@@ -1381,12 +1286,38 @@ namespace BoWeather
         public List<ChristmasLightsItem> Lights { get; private set; }
         public List<ChristmasStarItem> Stars { get; private set; }
         public List<ChristmasOrnamentItem> Ornaments { get; private set; }
-        public bool ShowSantaHat { get; set; }
-        public bool BehindActiveWindows { get; set; }
+        // Multi-monitor: every monitor's overlay has its own ChristmasManager (items in that monitor's
+        // local coordinates). The primary manager is the "owner": it holds the shared settings and
+        // saves the items of all linked monitors to one file, in screen coordinates.
+        private ChristmasManager _owner = null;
+        private readonly List<ChristmasManager> _linked = new List<ChristmasManager>();
+        private bool _behindActiveWindows;
 
-        public int TotalItemCount
+        /// <summary>Screen-space bounds of the monitor this manager draws on.</summary>
+        public Rectangle ScreenBounds { get; set; }
+
+        public bool BehindActiveWindows
+        {
+            get { return _owner != null ? _owner.BehindActiveWindows : _behindActiveWindows; }
+            set { if (_owner != null) _owner.BehindActiveWindows = value; else _behindActiveWindows = value; }
+        }
+
+        /// <summary>Items on this monitor only.</summary>
+        public int LocalItemCount
         {
             get { return Trees.Count + Gifts.Count + Lights.Count + Stars.Count + Ornaments.Count; }
+        }
+
+        /// <summary>Items on all monitors (the 30-item limit applies to the total).</summary>
+        public int TotalItemCount
+        {
+            get
+            {
+                if (_owner != null) return _owner.TotalItemCount;
+                int n = LocalItemCount;
+                for (int i = 0; i < _linked.Count; i++) n += _linked[i].LocalItemCount;
+                return n;
+            }
         }
 
         private object _grabbedItem = null;
@@ -1397,18 +1328,190 @@ namespace BoWeather
         private readonly Random _rand = new Random();
         private readonly string _settingsPath;
 
-        public ChristmasManager()
+        public ChristmasManager() : this(true)
+        {
+        }
+
+        /// <param name="loadSettings">False for secondary-monitor managers: the primary loads the file and hands them their items.</param>
+        public ChristmasManager(bool loadSettings)
         {
             Trees = new List<ChristmasTreeItem>();
             Gifts = new List<ChristmasGiftItem>();
             Lights = new List<ChristmasLightsItem>();
             Stars = new List<ChristmasStarItem>();
             Ornaments = new List<ChristmasOrnamentItem>();
-            ShowSantaHat = false;
-            BehindActiveWindows = true;
+            _behindActiveWindows = true;
 
             _settingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "christmas_settings.txt");
-            LoadSettings();
+            if (loadSettings) LoadSettings();
+        }
+
+        // ------------------------------------------------------------------
+        // Multi-monitor linking and item hand-off
+        // ------------------------------------------------------------------
+
+        /// <summary>Links a secondary monitor's manager to this (primary) manager.</summary>
+        public void LinkSecondary(ChristmasManager sec, Rectangle secScreenBounds)
+        {
+            if (sec == null || sec == this || _owner != null) return;
+            sec._owner = this;
+            sec.ScreenBounds = secScreenBounds;
+            if (!_linked.Contains(sec)) _linked.Add(sec);
+        }
+
+        /// <summary>
+        /// Pulls every linked monitor's items back into this manager (converted to this monitor's
+        /// coordinates) and unlinks them. Called before secondary overlays are destroyed so nothing is lost.
+        /// </summary>
+        public void UnlinkAllSecondaries()
+        {
+            for (int i = 0; i < _linked.Count; i++)
+            {
+                ChristmasManager sec = _linked[i];
+                foreach (object item in sec.AllItems())
+                {
+                    sec.MoveItemTo(item, this);
+                }
+                sec._grabbedItem = null;
+                sec._grabbedPart = PART_NONE;
+                sec._owner = null;
+            }
+            _linked.Clear();
+        }
+
+        /// <summary>Moves items whose position lies on a linked monitor onto that monitor's manager.</summary>
+        /// Items that are on no connected monitor (e.g. that monitor was unplugged) are pulled back onto this one.
+        public void RedistributeToSecondaries()
+        {
+            if (ScreenBounds.Width <= 0 || ScreenBounds.Height <= 0) return;
+            bool changed = false;
+            foreach (object item in AllItems())
+            {
+                PointF p = GetItemAnchor(item);
+                Point screenPt = new Point((int)(p.X + ScreenBounds.Left), (int)(p.Y + ScreenBounds.Top));
+                if (ScreenBounds.Contains(screenPt)) continue;
+
+                bool moved = false;
+                for (int i = 0; i < _linked.Count; i++)
+                {
+                    if (_linked[i].ScreenBounds.Contains(screenPt))
+                    {
+                        MoveItemTo(item, _linked[i]);
+                        moved = true;
+                        break;
+                    }
+                }
+
+                if (!moved)
+                {
+                    const float margin = 60f;
+                    float cx = Math.Max(margin, Math.Min(ScreenBounds.Width - margin, p.X));
+                    float cy = Math.Max(margin, Math.Min(ScreenBounds.Height - margin, p.Y));
+                    ShiftItem(item, cx - p.X, cy - p.Y);
+                    changed = true;
+                }
+            }
+            if (changed) SaveSettings();
+        }
+
+        /// <summary>The item currently being dragged, or null.</summary>
+        public object GrabbedItem { get { return _grabbedItem; } }
+
+        /// <summary>
+        /// True if the current drag can be carried to another monitor (light strings only when dragged by the wire,
+        /// not by one of their end handles).
+        /// </summary>
+        public bool CanTransferGrabbedItem
+        {
+            get
+            {
+                if (_grabbedItem == null) return false;
+                if (_grabbedItem is ChristmasLightsItem) return _grabbedPart == PART_BODY;
+                return true;
+            }
+        }
+
+        /// <summary>Hands the item being dragged over to another monitor's manager, which continues the drag.</summary>
+        public bool TransferGrabbedItemTo(ChristmasManager dst, float dstMouseX, float dstMouseY)
+        {
+            if (dst == null || dst == this || !CanTransferGrabbedItem) return false;
+            object item = _grabbedItem;
+            int part = _grabbedPart;
+            _grabbedItem = null;
+            _grabbedPart = PART_NONE;
+            _prevMouseX = -1;
+            _prevMouseY = -1;
+
+            MoveItemTo(item, dst);
+            dst._grabbedItem = item;
+            dst._grabbedPart = part;
+            dst._prevMouseX = (int)dstMouseX;
+            dst._prevMouseY = (int)dstMouseY;
+            return true;
+        }
+
+        private List<object> AllItems()
+        {
+            List<object> all = new List<object>();
+            all.AddRange(Trees.ToArray());
+            all.AddRange(Gifts.ToArray());
+            all.AddRange(Lights.ToArray());
+            all.AddRange(Stars.ToArray());
+            all.AddRange(Ornaments.ToArray());
+            return all;
+        }
+
+        private static PointF GetItemAnchor(object item)
+        {
+            if (item is ChristmasTreeItem) { ChristmasTreeItem t = (ChristmasTreeItem)item; return new PointF(t.X, t.Y); }
+            if (item is ChristmasGiftItem) { ChristmasGiftItem g = (ChristmasGiftItem)item; return new PointF(g.X, g.Y); }
+            if (item is ChristmasLightsItem) { return ((ChristmasLightsItem)item).GetMidpoint(); }
+            if (item is ChristmasStarItem) { ChristmasStarItem s = (ChristmasStarItem)item; return new PointF(s.X, s.Y); }
+            if (item is ChristmasOrnamentItem) { ChristmasOrnamentItem o = (ChristmasOrnamentItem)item; return new PointF(o.X, o.Y); }
+            return PointF.Empty;
+        }
+
+        /// <summary>Removes an item from this manager and adds it to dst, converting to dst's local coordinates.</summary>
+        private void MoveItemTo(object item, ChristmasManager dst)
+        {
+            if (item is ChristmasTreeItem) { Trees.Remove((ChristmasTreeItem)item); dst.Trees.Add((ChristmasTreeItem)item); }
+            else if (item is ChristmasGiftItem) { Gifts.Remove((ChristmasGiftItem)item); dst.Gifts.Add((ChristmasGiftItem)item); }
+            else if (item is ChristmasLightsItem) { Lights.Remove((ChristmasLightsItem)item); dst.Lights.Add((ChristmasLightsItem)item); }
+            else if (item is ChristmasStarItem) { Stars.Remove((ChristmasStarItem)item); dst.Stars.Add((ChristmasStarItem)item); }
+            else if (item is ChristmasOrnamentItem) { Ornaments.Remove((ChristmasOrnamentItem)item); dst.Ornaments.Add((ChristmasOrnamentItem)item); }
+            else return;
+
+            ShiftItem(item, ScreenBounds.Left - dst.ScreenBounds.Left, ScreenBounds.Top - dst.ScreenBounds.Top);
+        }
+
+        /// <summary>Moves an item by (dx, dy) and detaches it from any window it was sitting on.</summary>
+        private static void ShiftItem(object item, float dx, float dy)
+        {
+            if (item is ChristmasTreeItem)
+            {
+                ChristmasTreeItem t = (ChristmasTreeItem)item;
+                t.X += dx; t.Y += dy; t.AttachedWindow = IntPtr.Zero;
+            }
+            else if (item is ChristmasGiftItem)
+            {
+                ChristmasGiftItem g = (ChristmasGiftItem)item;
+                g.X += dx; g.Y += dy; g.AttachedWindow = IntPtr.Zero;
+            }
+            else if (item is ChristmasLightsItem)
+            {
+                ChristmasLightsItem l = (ChristmasLightsItem)item;
+                l.X1 += dx; l.Y1 += dy; l.X2 += dx; l.Y2 += dy;
+            }
+            else if (item is ChristmasStarItem)
+            {
+                ChristmasStarItem s = (ChristmasStarItem)item;
+                s.X += dx; s.Y += dy; s.AttachedWindow = IntPtr.Zero;
+            }
+            else if (item is ChristmasOrnamentItem)
+            {
+                ChristmasOrnamentItem o = (ChristmasOrnamentItem)item;
+                o.X += dx; o.Y += dy; o.AttachedWindow = IntPtr.Zero;
+            }
         }
 
         public ChristmasTreeItem AddTree(float x, float y)
@@ -1488,12 +1591,25 @@ namespace BoWeather
 
         public void ClearAll()
         {
+            if (_owner != null)
+            {
+                _owner.ClearAll();
+                return;
+            }
+            ClearLocalItems();
+            for (int i = 0; i < _linked.Count; i++) _linked[i].ClearLocalItems();
+            SaveSettings();
+        }
+
+        private void ClearLocalItems()
+        {
             Trees.Clear();
             Gifts.Clear();
             Lights.Clear();
             Stars.Clear();
             Ornaments.Clear();
-            SaveSettings();
+            _grabbedItem = null;
+            _grabbedPart = PART_NONE;
         }
 
         public void UpdateHover(float mouseX, float mouseY)
@@ -2270,42 +2386,63 @@ namespace BoWeather
 
         public void SaveSettings()
         {
+            // Secondary monitors save through the primary so all monitors share one file
+            if (_owner != null)
+            {
+                _owner.SaveSettings();
+                return;
+            }
+
             try
             {
                 List<string> lines = new List<string>();
-                lines.Add("santahat=" + ShowSantaHat.ToString().ToLower());
                 lines.Add("behindwindows=" + BehindActiveWindows.ToString().ToLower());
 
-                foreach (ChristmasTreeItem t in Trees)
+                // Positions are written in screen coordinates. The primary monitor's top-left is (0,0),
+                // so files written before multi-monitor support load unchanged.
+                AppendItemLines(lines, this);
+                for (int i = 0; i < _linked.Count; i++)
                 {
-                    lines.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, "tree={0:F1},{1:F1}", t.X, t.Y));
-                }
-
-                foreach (ChristmasGiftItem g in Gifts)
-                {
-                    lines.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, "gift={0:F1},{1:F1},#{2:X2}{3:X2}{4:X2},#{5:X2}{6:X2}{7:X2}",
-                        g.X, g.Y, g.BoxColor.R, g.BoxColor.G, g.BoxColor.B, g.RibbonColor.R, g.RibbonColor.G, g.RibbonColor.B));
-                }
-
-                foreach (ChristmasLightsItem l in Lights)
-                {
-                    lines.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, "lights={0:F1},{1:F1},{2:F1},{3:F1}",
-                        l.X1, l.Y1, l.X2, l.Y2));
-                }
-
-                foreach (ChristmasStarItem s in Stars)
-                {
-                    lines.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, "star={0:F1},{1:F1}", s.X, s.Y));
-                }
-
-                foreach (ChristmasOrnamentItem o in Ornaments)
-                {
-                    lines.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, "ornament={0},{1:F1},{2:F1}", o.Type, o.X, o.Y));
+                    AppendItemLines(lines, _linked[i]);
                 }
 
                 File.WriteAllLines(_settingsPath, lines.ToArray());
             }
             catch { }
+        }
+
+        private static void AppendItemLines(List<string> lines, ChristmasManager m)
+        {
+            System.Globalization.CultureInfo inv = System.Globalization.CultureInfo.InvariantCulture;
+            float ox = m.ScreenBounds.Left;
+            float oy = m.ScreenBounds.Top;
+
+            foreach (ChristmasTreeItem t in m.Trees.ToArray())
+            {
+                lines.Add(string.Format(inv, "tree={0:F1},{1:F1}", t.X + ox, t.Y + oy));
+            }
+
+            foreach (ChristmasGiftItem g in m.Gifts.ToArray())
+            {
+                lines.Add(string.Format(inv, "gift={0:F1},{1:F1},#{2:X2}{3:X2}{4:X2},#{5:X2}{6:X2}{7:X2}",
+                    g.X + ox, g.Y + oy, g.BoxColor.R, g.BoxColor.G, g.BoxColor.B, g.RibbonColor.R, g.RibbonColor.G, g.RibbonColor.B));
+            }
+
+            foreach (ChristmasLightsItem l in m.Lights.ToArray())
+            {
+                lines.Add(string.Format(inv, "lights={0:F1},{1:F1},{2:F1},{3:F1}",
+                    l.X1 + ox, l.Y1 + oy, l.X2 + ox, l.Y2 + oy));
+            }
+
+            foreach (ChristmasStarItem s in m.Stars.ToArray())
+            {
+                lines.Add(string.Format(inv, "star={0:F1},{1:F1}", s.X + ox, s.Y + oy));
+            }
+
+            foreach (ChristmasOrnamentItem o in m.Ornaments.ToArray())
+            {
+                lines.Add(string.Format(inv, "ornament={0},{1:F1},{2:F1}", o.Type, o.X + ox, o.Y + oy));
+            }
         }
 
         public void LoadSettings()
@@ -2330,11 +2467,8 @@ namespace BoWeather
                     string key = line.Substring(0, eq).Trim().ToLower();
                     string val = line.Substring(eq + 1).Trim();
 
-                    if (key == "santahat")
-                    {
-                        ShowSantaHat = (val.ToLower() == "true");
-                    }
-                    else if (key == "behindwindows")
+                    // (older files may still contain "santahat=..."; snowman hats are now chosen per snowman)
+                    if (key == "behindwindows")
                     {
                         BehindActiveWindows = (val.ToLower() == "true");
                     }

@@ -89,6 +89,9 @@ namespace BoWeather
         [DllImport("user32.dll")]
         private static extern IntPtr WindowFromPoint(POINT Point);
 
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
         private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
         private LowLevelMouseProc _mouseProc;
         private IntPtr _mouseHook = IntPtr.Zero;
@@ -240,6 +243,9 @@ namespace BoWeather
         private readonly bool _isPrimary;
         private Screen _targetScreen;
         private readonly List<OverlayForm> _secondaryOverlays = new List<OverlayForm>();
+        private OverlayForm _primaryOwner = null;     // set on secondary overlays
+        private SnowmanDecorForm _snowmanPanel = null; // primary only
+        private static readonly uint CurrentProcessId = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         private readonly object _overlayListLock = new object();
         private readonly object _interactionLock = new object();
         private OverlayForm _activeHookOverlay = null;
@@ -588,6 +594,16 @@ namespace BoWeather
 
         private void DisposeSecondaryOverlays()
         {
+            // Pull decorations on secondary monitors back into the primary manager so they are kept
+            // (and still saved) when the secondary overlays go away.
+            if (_isPrimary && _particleSystem != null && _particleSystem.Christmas != null)
+            {
+                lock (_interactionLock)
+                {
+                    _particleSystem.Christmas.UnlinkAllSecondaries();
+                }
+            }
+
             List<OverlayForm> oldList;
             lock (_overlayListLock)
             {
@@ -627,6 +643,7 @@ namespace BoWeather
                 if (scr.Primary || (primary != null && scr.Bounds == primary.Bounds)) continue;
 
                 OverlayForm sec = new OverlayForm(scr, false);
+                sec._primaryOwner = this;
                 SyncSettingsTo(sec);
                 created.Add(sec);
                 sec.Show();
@@ -636,6 +653,22 @@ namespace BoWeather
             lock (_overlayListLock)
             {
                 _secondaryOverlays.AddRange(created);
+            }
+
+            // Link each monitor's decorations to the primary and move saved items onto the monitor they belong to
+            ChristmasManager primaryMgr = _particleSystem != null ? _particleSystem.Christmas : null;
+            if (primaryMgr != null)
+            {
+                lock (_interactionLock)
+                {
+                    primaryMgr.ScreenBounds = _cachedBounds;
+                    for (int i = 0; i < created.Count; i++)
+                    {
+                        ChristmasManager secMgr = created[i].Christmas;
+                        if (secMgr != null) primaryMgr.LinkSecondary(secMgr, created[i]._cachedBounds);
+                    }
+                    primaryMgr.RedistributeToSecondaries();
+                }
             }
         }
 
@@ -795,7 +828,7 @@ namespace BoWeather
 
             lock (_interactionLock)
             {
-                if (_isPrimary && _particleSystem.Christmas != null)
+                if (_particleSystem.Christmas != null)
                 {
                     _particleSystem.Christmas.UpdateHover(mouseX, mouseY);
                 }
@@ -944,6 +977,27 @@ namespace BoWeather
                         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                     }
 
+                    // Each monitor has its own overlay and SnowballManager. When a dragged snowball/snowman
+                    // is carried onto another monitor, hand it over so that monitor draws and owns it.
+                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting))
+                    {
+                        OverlayForm dest = FindOverlayAt(hook.pt.x, hook.pt.y);
+                        if (dest != null && dest != target && !dest.IsDisposed && TryTransferDrag(target, dest, hook.pt))
+                        {
+                            target = dest;
+                            lock (_overlayListLock)
+                            {
+                                _activeHookOverlay = dest;
+                            }
+                        }
+                    }
+
+                    // Clicks on our own panels (e.g. the snowman panel) belong to that panel, not to snow behind it
+                    if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MOUSEWHEEL) && !target.IsInteracting && IsOwnUiWindowAt(hook.pt))
+                    {
+                        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                    }
+
                     int waitMs = (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) ? 25 : 10;
                     bool entered = Monitor.TryEnter(target._interactionLock, waitMs);
                     if (!entered)
@@ -992,6 +1046,160 @@ namespace BoWeather
             catch { }
 
             return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        /// <summary>
+        /// Moves the snowball or Christmas decoration being dragged on <paramref name="src"/> into
+        /// <paramref name="dst"/>'s managers and continues the drag there. Returns false (no change) if
+        /// either overlay is busy or nothing transferable is being dragged.
+        /// </summary>
+        private static bool TryTransferDrag(OverlayForm src, OverlayForm dst, POINT pt)
+        {
+            if (src._particleSystem == null || dst._particleSystem == null) return false;
+
+            bool srcEntered = false;
+            bool dstEntered = false;
+            try
+            {
+                srcEntered = Monitor.TryEnter(src._interactionLock, 10);
+                if (!srcEntered) return false;
+                dstEntered = Monitor.TryEnter(dst._interactionLock, 10);
+                if (!dstEntered) return false;
+
+                if (dst.IsInteracting) return false;
+
+                Rectangle db = dst._cachedBounds;
+                float dstX = pt.x - db.Left;
+                float dstY = pt.y - db.Top;
+
+                if (src._isHookInteracting && src._particleSystem.Snowballs.DraggedBall != null)
+                {
+                    Snowball ball = src._particleSystem.Snowballs.DetachDraggedBall();
+                    src._isHookInteracting = false;
+                    dst._particleSystem.Snowballs.AdoptDraggedBall(ball, dstX, dstY);
+                    dst._isHookInteracting = true;
+                    return true;
+                }
+
+                ChristmasManager srcXmas = src._particleSystem.Christmas;
+                ChristmasManager dstXmas = dst._particleSystem.Christmas;
+                if (src._isChristmasInteracting && srcXmas != null && dstXmas != null &&
+                    srcXmas.TransferGrabbedItemTo(dstXmas, dstX, dstY))
+                {
+                    src._isChristmasInteracting = false;
+                    dst._isChristmasInteracting = true;
+                    return true;
+                }
+                return false;
+            }
+            finally
+            {
+                if (dstEntered) Monitor.Exit(dst._interactionLock);
+                if (srcEntered) Monitor.Exit(src._interactionLock);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Snowman dress-up panel (primary overlay only; runs on the UI thread)
+        // ------------------------------------------------------------------
+
+        private List<OverlayForm> AllOverlays()
+        {
+            List<OverlayForm> all = new List<OverlayForm>();
+            all.Add(this);
+            lock (_overlayListLock)
+            {
+                for (int i = 0; i < _secondaryOverlays.Count; i++)
+                {
+                    if (_secondaryOverlays[i] != null && !_secondaryOverlays[i].IsDisposed) all.Add(_secondaryOverlays[i]);
+                }
+            }
+            return all;
+        }
+
+        private OverlayForm FindSnowballOwner(Snowball b)
+        {
+            foreach (OverlayForm o in AllOverlays())
+            {
+                if (o._particleSystem == null) continue;
+                lock (o._interactionLock)
+                {
+                    if (o._particleSystem.Snowballs.Contains(b)) return o;
+                }
+            }
+            return null;
+        }
+
+        private void ShatterSnowballAnywhere(Snowball b)
+        {
+            OverlayForm owner = FindSnowballOwner(b);
+            if (owner == null) return;
+            lock (owner._interactionLock)
+            {
+                owner._particleSystem.Snowballs.ShatterBall(b, owner._particleSystem.SpawnSnowPuff);
+            }
+        }
+
+        internal void ShowSnowmanPanel(Snowball snowman)
+        {
+            if (!_isPrimary || IsDisposed || snowman == null) return;
+
+            if (_snowmanPanel != null && !_snowmanPanel.IsDisposed)
+            {
+                if (_snowmanPanel.Ball == snowman) { _snowmanPanel.Activate(); return; }
+                _snowmanPanel.Close();
+            }
+
+            OverlayForm owner = FindSnowballOwner(snowman);
+            if (owner == null) return;
+
+            bool dark = TrayManager != null ? TrayManager.IsDarkMode : true;
+            bool isId = TrayManager == null || TrayManager.CurrentLanguage == AppLanguage.Indonesian;
+            SnowmanDecorForm panel = new SnowmanDecorForm(snowman,
+                delegate(Snowball b) { return FindSnowballOwner(b) != null; },
+                ShatterSnowballAnywhere, dark, isId);
+
+            // Place the panel beside the snowman, inside that monitor's working area
+            RectangleF sb = snowman.GetBounds();
+            Rectangle ob = owner._cachedBounds;
+            Rectangle snowScreen = new Rectangle((int)(ob.Left + sb.Left), (int)(ob.Top + sb.Top), (int)sb.Width, (int)sb.Height);
+            Rectangle wa = Screen.FromRectangle(ob).WorkingArea;
+            int x = snowScreen.Right + 24;
+            if (x + panel.Width > wa.Right) x = snowScreen.Left - 24 - panel.Width;
+            if (x < wa.Left) x = wa.Left + 12;
+            int y = snowScreen.Top + snowScreen.Height / 2 - panel.Height / 2;
+            y = Math.Max(wa.Top + 12, Math.Min(wa.Bottom - panel.Height - 12, y));
+            panel.Location = new Point(x, y);
+
+            panel.FormClosed += delegate { if (_snowmanPanel == panel) _snowmanPanel = null; };
+            _snowmanPanel = panel;
+            panel.Show();
+            panel.Activate();
+        }
+
+        /// <summary>
+        /// True if the point is over one of this app's own windows (panels, widget, control center),
+        /// so mouse clicks there must not grab, shatter or roll snowballs behind it.
+        /// </summary>
+        private bool IsOwnUiWindowAt(POINT pt)
+        {
+            IntPtr w = WindowFromPoint(pt);
+            if (w == IntPtr.Zero) return false;
+            IntPtr root = GetAncestor(w, GA_ROOT);
+            if (root == IntPtr.Zero) root = w;
+            uint pid;
+            GetWindowThreadProcessId(root, out pid);
+            if (pid != CurrentProcessId) return false;
+
+            if (root == _cachedHandle) return false;
+            lock (_overlayListLock)
+            {
+                for (int i = 0; i < _secondaryOverlays.Count; i++)
+                {
+                    if (_secondaryOverlays[i] != null && root == _secondaryOverlays[i]._cachedHandle) return false;
+                }
+            }
+            return true;
         }
 
         private bool ProcessHookMouseEvent(int msg, MSLLHOOKSTRUCT hook)
@@ -1175,6 +1383,14 @@ namespace BoWeather
                 if (hit != null)
                 {
                     _isRightClickInteracting = true;
+                    if (hit.BallCount >= 3)
+                    {
+                        // Full snowman: open its dress-up panel (on the UI thread) instead of shattering it
+                        Snowball snowman = hit;
+                        OverlayForm primary = _primaryOwner ?? this;
+                        try { primary.BeginInvoke((MethodInvoker)delegate { primary.ShowSnowmanPanel(snowman); }); } catch { }
+                        return true;
+                    }
                     _particleSystem.Snowballs.ShatterBall(hit, _particleSystem.SpawnSnowPuff);
                     return true; // Consume event! Shatter into flurry, no desktop context menu!
                 }
