@@ -1,6 +1,6 @@
 ================================================================================
   BoWeather - Interactive Desktop Weather & Physics
-  Version: 1.0.0 (Portable Edition)
+  Version: 1.2.0 (Portable Edition)
   Repository: https://github.com/Botann001/BoWeather
 ================================================================================
 
@@ -35,7 +35,9 @@ PANDUAN PENGGUNAAN:
      Tumpuk hingga 3 bola untuk menjadikannya Manusia Salju lengkap!
    - Rontokkan Salju: Goyangkan atau geser jendela Windows dengan cepat,
      dan salju di atas jendela akan rontok berjatuhan menimbun Taskbar!
-   - Hancurkan Salju: Klik kanan pada bola salju untuk memecahkannya.
+   - Hancurkan Salju: Klik kanan pada bola salju (1 atau 2 tumpuk) untuk memecahkannya.
+   - Dandani Manusia Salju: Klik kanan Manusia Salju untuk membuka panel Topi, Wajah,
+     Badan, dan Pakaian. Klik item lagi untuk melepas, tombol Hancurkan untuk memecahkannya.
 
 4. Auto-Pause Saat Main Game:
    - BoWeather secara otomatis menghentikan animasi (0% CPU & GPU) saat Anda membuka game
@@ -78,7 +80,9 @@ HOW TO USE:
      Stack up to 3 balls to assemble a complete, charming snowman!
    - Shake-Off Window Snow: Quickly move or shake an active window,
      and accumulated snow will realistically slide down and pile up on your Taskbar!
-   - Shatter Snowball: Right-click on any snowball to burst it into a snow flurry.
+   - Shatter Snowball: Right-click a single snowball (or a 2-ball stack) to burst it into a snow flurry.
+   - Dress Up a Snowman: Right-click a snowman to open the Hat, Face, Body and Clothes panel.
+     Click an item again to remove it, or press Shatter to burst the snowman.
 
 4. Auto-Pause While Gaming:
    - BoWeather automatically pauses animation (0% CPU & GPU) whenever you launch a game
