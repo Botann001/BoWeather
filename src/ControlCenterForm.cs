@@ -545,8 +545,32 @@ namespace BoWeather
             Color xmasBg = _isDarkMode ? Color.FromArgb(200, 20, 80, 48) : Color.FromArgb(240, 220, 248, 230);
             Color xmasHover = _isDarkMode ? Color.FromArgb(250, 28, 105, 62) : Color.FromArgb(255, 200, 240, 215);
             Color xmasFg = _isDarkMode ? Color.White : Color.FromArgb(255, 15, 80, 35);
-            DrawActionButton(g, _btnChristmasRect, "tree", isId ? "Dekorasi Natal…" : "Christmas…",
-                xmasBg, xmasFg, _hoveredBtn == 4 ? xmasHover : xmasBg, false);
+            FeatureButtonMode featMode = CurrentFeatureMode();
+            if (featMode == FeatureButtonMode.Christmas)
+            {
+                DrawActionButton(g, _btnChristmasRect, "tree", isId ? "Dekorasi Natal…" : "Christmas…",
+                    xmasBg, xmasFg, _hoveredBtn == 4 ? xmasHover : xmasBg, false);
+            }
+            else if (featMode == FeatureButtonMode.Autumn)
+            {
+                // Autumn: the same button opens the leaf tools and shows the active one
+                Color leafBg = _isDarkMode ? Color.FromArgb(215, 150, 62, 18) : Color.FromArgb(245, 255, 228, 205);
+                Color leafHover = _isDarkMode ? Color.FromArgb(255, 194, 84, 24) : Color.FromArgb(255, 255, 212, 178);
+                Color leafFg = _isDarkMode ? Color.White : Color.FromArgb(255, 150, 60, 12);
+                string leafText = (isId ? "Alat: " : "Tool: ") + LeafToolsForm.ToolName(LeafTools.Current, isId);
+                DrawActionButton(g, _btnChristmasRect, "autumn", leafText,
+                    leafBg, leafFg, _hoveredBtn == 4 ? leafHover : leafBg, false);
+            }
+            else if (featMode == FeatureButtonMode.Rain)
+            {
+                // Rain: the same button opens the rain tools and shows the active one
+                Color rainBg = _isDarkMode ? Color.FromArgb(215, 24, 74, 130) : Color.FromArgb(245, 214, 234, 255);
+                Color rainHover = _isDarkMode ? Color.FromArgb(255, 34, 96, 165) : Color.FromArgb(255, 196, 222, 255);
+                Color rainFg = _isDarkMode ? Color.White : Color.FromArgb(255, 18, 80, 150);
+                string rainText = (isId ? "Alat: " : "Tool: ") + RainToolsForm.ToolName(RainTools.Current, isId);
+                DrawActionButton(g, _btnChristmasRect, "rain", rainText,
+                    rainBg, rainFg, _hoveredBtn == 4 ? rainHover : rainBg, false);
+            }
 
             bool plowActive = _overlay.Particles.Snowplow != null && _overlay.Particles.Snowplow.IsActive;
             Color plowBg = _isDarkMode ? Color.FromArgb(215, 180, 95, 10) : Color.FromArgb(245, 254, 240, 195);
@@ -555,7 +579,7 @@ namespace BoWeather
             string plowBtnText = plowActive
                 ? (isId ? "Truk Turbo!" : "Turbo Plow!")
                 : (isId ? "Panggil Truk" : "Call Snowplow");
-            DrawActionButton(g, _btnSnowplowRect, "snowplow", plowBtnText,
+            DrawActionButton(g, PlowButtonRect, "snowplow", plowBtnText,
                 plowBg, plowFg, _hoveredBtn == 5 ? plowHover : plowBg, false);
 
             // 6. Action Buttons 2x2 Grid (Radius 14)
@@ -758,8 +782,8 @@ namespace BoWeather
             else if (_btnBrowseWallRect.Contains(pt)) newBtn = 1;
             else if (_btnLangRect.Contains(pt)) newBtn = 2;
             else if (_btnExitRect.Contains(pt)) newBtn = 3;
-            else if (_btnChristmasRect.Contains(pt)) newBtn = 4;
-            else if (_btnSnowplowRect.Contains(pt)) newBtn = 5;
+            else if (CurrentFeatureMode() != FeatureButtonMode.Hidden && _btnChristmasRect.Contains(pt)) newBtn = 4;
+            else if (PlowButtonRect.Contains(pt)) newBtn = 5;
             if (newBtn != _hoveredBtn) { _hoveredBtn = newBtn; needRepaint = true; }
 
             // Cursor
@@ -867,12 +891,15 @@ namespace BoWeather
             }
 
             // Action Buttons
-            if (_btnChristmasRect.Contains(pt))
+            FeatureButtonMode clickMode = CurrentFeatureMode();
+            if (clickMode != FeatureButtonMode.Hidden && _btnChristmasRect.Contains(pt))
             {
-                OpenChristmasDecor();
+                if (clickMode == FeatureButtonMode.Autumn) OpenLeafTools();
+                else if (clickMode == FeatureButtonMode.Rain) OpenRainTools();
+                else OpenChristmasDecor();
                 return;
             }
-            if (_btnSnowplowRect.Contains(pt))
+            if (PlowButtonRect.Contains(pt))
             {
                 if (_overlay.Particles.CurrentEffect != EffectType.Snow)
                 {
@@ -949,6 +976,65 @@ namespace BoWeather
             if (_densityValue < 34) _trayManager.SetDensity(DensityLevel.Low);
             else if (_densityValue < 67) _trayManager.SetDensity(DensityLevel.Medium);
             else _trayManager.SetDensity(DensityLevel.High);
+        }
+
+        private enum FeatureButtonMode { Christmas, Autumn, Rain, Hidden }
+
+        /// <summary>The left feature button follows the season: Christmas decorations in snow,
+        /// leaf tools in autumn, rain tools in rain, hidden for the other weathers.</summary>
+        private FeatureButtonMode CurrentFeatureMode()
+        {
+            EffectType fx = _overlay.Particles.CurrentEffect;
+            if (fx == EffectType.Snow) return FeatureButtonMode.Christmas;
+            if (fx == EffectType.AutumnLeaves) return FeatureButtonMode.Autumn;
+            if (fx == EffectType.Rain) return FeatureButtonMode.Rain;
+            return FeatureButtonMode.Hidden;
+        }
+
+        public void OpenRainTools()
+        {
+            bool isId = (_trayManager != null && _trayManager.CurrentLanguage == AppLanguage.Indonesian);
+            RainManager rain = _overlay.Particles.Rain;
+            using (RainToolsForm form = new RainToolsForm(_isDarkMode, isId,
+                delegate { return rain.PlacedBucketCount; },
+                delegate
+                {
+                    bool placed = false;
+                    _overlay.RunLocked(delegate { placed = rain.AddPlacedBucket(-1f); });
+                    return placed;
+                },
+                delegate { return rain.CharacterCount; },
+                delegate(string kind)
+                {
+                    bool added = false;
+                    _overlay.RunLocked(delegate { added = rain.AddCharacter(kind); });
+                    return added;
+                }))
+            {
+                form.ShowDialog();
+            }
+            Invalidate();
+        }
+
+        /// <summary>The snowplow button takes the whole row when the feature button is hidden.</summary>
+        private Rectangle PlowButtonRect
+        {
+            get
+            {
+                if (CurrentFeatureMode() != FeatureButtonMode.Hidden) return _btnSnowplowRect;
+                return new Rectangle(_btnChristmasRect.X, _btnSnowplowRect.Y,
+                    _btnSnowplowRect.Right - _btnChristmasRect.X, _btnSnowplowRect.Height);
+            }
+        }
+
+        public void OpenLeafTools()
+        {
+            bool isId = (_trayManager != null && _trayManager.CurrentLanguage == AppLanguage.Indonesian);
+            using (LeafToolsForm form = new LeafToolsForm(_isDarkMode, isId))
+            {
+                form.ShowDialog();
+            }
+            Invalidate();
         }
 
         public void OpenChristmasDecor()

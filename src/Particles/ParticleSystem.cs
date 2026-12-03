@@ -38,6 +38,14 @@ namespace BoWeather.Particles
         public event Action SnowplowSummoned;
 
         public SnowballManager Snowballs { get { return _snowballManager; } }
+
+        // Autumn: leaves settling on the ground, leaf piles, rake / shovel / blower
+        private readonly LeafManager _leafManager = new LeafManager();
+        public LeafManager Leaves { get { return _leafManager; } }
+
+        // Rain: puddles, bucket / umbrella / mop, standing buckets, rainbow afterwards
+        private readonly RainManager _rainManager = new RainManager();
+        public RainManager Rain { get { return _rainManager; } }
         public ChristmasManager Christmas { get { return _christmasManager; } }
         public SnowplowManager Snowplow { get { return _snowplowManager; } }
 
@@ -94,6 +102,14 @@ namespace BoWeather.Particles
             {
                 _isMeltingSnow = false;
             }
+
+            // Ground leaves and piles fade away when leaving autumn
+            if (oldEffect == EffectType.AutumnLeaves) _leafManager.StartFadingAll();
+            if (newEffect == EffectType.AutumnLeaves) _leafManager.StopFadingAll();
+
+            // Puddles dry up and a rainbow shows for a few seconds when the rain stops
+            if (oldEffect == EffectType.Rain) _rainManager.StartFadingAll();
+            if (newEffect == EffectType.Rain) _rainManager.StopFadingAll();
 
             // 3. Spawn incoming weather particles scattered across screen with smooth fade-in
             float scale = (_screenWidth * _screenHeight) / (1920f * 1080f);
@@ -523,6 +539,20 @@ namespace BoWeather.Particles
                 _snowplowManager.Update(winMgr, _snowballManager, _currentEffect, _enableWindowPhysics, _screenWidth, groundY, SpawnSnowPuff);
             }
 
+            if (_currentEffect == EffectType.AutumnLeaves || _leafManager.HasItems)
+            {
+                _leafManager.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY, dynamicWind);
+            }
+            if (_currentEffect == EffectType.Rain || _rainManager.HasItems)
+            {
+                _rainManager.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY, _currentEffect == EffectType.Rain);
+            }
+            bool rainActive = _currentEffect == EffectType.Rain;
+
+            float blowX, blowY;
+            int blowFacing;
+            bool blowing = _leafManager.TryGetBlowerCone(out blowX, out blowY, out blowFacing);
+
             for (int i = _particles.Count - 1; i >= 0; i--)
             {
                 Particle p = _particles[i];
@@ -630,6 +660,13 @@ namespace BoWeather.Particles
                 {
                     p.X += dynamicWind * 1.8f;
                     p.Y += p.Vy;
+
+                    // Caught by the umbrella or a bucket
+                    if (rainActive && !p.IsFadingOut && _rainManager.TryCatchDrop(p.X, p.PrevY, p.Y))
+                    {
+                        ResetParticle(p);
+                        continue;
+                    }
                 }
                 else if (p.Effect == EffectType.Snow)
                 {
@@ -644,6 +681,18 @@ namespace BoWeather.Particles
                     float sway = (float)Math.Sin(p.FlutterPhase) * (p.Effect == EffectType.AutumnLeaves ? 2.2f : 0.8f);
                     p.X += sway + dynamicWind;
                     p.Y += p.Vy;
+
+                    // The leaf blower also pushes leaves that are still falling
+                    if (blowing && p.Effect == EffectType.AutumnLeaves)
+                    {
+                        float bs = LeafManager.BlowerStrengthAt(blowX, blowY, blowFacing, p.X, p.Y);
+                        if (bs > 0f)
+                        {
+                            p.X += blowFacing * bs * 9f;
+                            p.Y -= bs * 2.6f;
+                            p.Angle += blowFacing * bs * 12f;
+                        }
+                    }
                 }
 
                 // Window collision on floating windows (top ledge)
@@ -672,6 +721,13 @@ namespace BoWeather.Particles
                             ResetParticle(p);
                             continue;
                         }
+                        else if (p.Effect == EffectType.AutumnLeaves && !p.IsFadingOut && _currentEffect == EffectType.AutumnLeaves)
+                        {
+                            // Autumn leaves stay on top of the window, where the blower and shovel can reach them
+                            _leafManager.AddOnWindow(p.X, winTop, hitHandle, hitOffsetX, p.Size, p.Angle, p.Color);
+                            ResetParticle(p);
+                            continue;
+                        }
                         else
                         {
                             p.State = ParticleState.Resting;
@@ -689,6 +745,16 @@ namespace BoWeather.Particles
                 float floorLevel = (_taskbarTop > 100 && _taskbarTop < _screenHeight) ? _taskbarTop : (_screenHeight - 14);
                 if (p.Y > floorLevel)
                 {
+                    // Autumn leaves stay on the ground (or land on a leaf pile) instead of vanishing
+                    if (p.Effect == EffectType.AutumnLeaves && !p.IsFadingOut && _currentEffect == EffectType.AutumnLeaves)
+                    {
+                        _leafManager.AddLanded(p.X, groundY, p.Size, p.Angle, p.Color);
+                    }
+                    // Rain reaching the taskbar fills the puddles
+                    if (p.Effect == EffectType.Rain && rainActive && !p.IsFadingOut)
+                    {
+                        _rainManager.AddRainAt(p.X);
+                    }
                     if (p.Effect == EffectType.Snow && winMgr != null && winMgr.FloorSnowPoints != null)
                     {
                         float rel = p.X / _screenWidth;
@@ -1035,6 +1101,18 @@ namespace BoWeather.Particles
                 }
             }
 
+            // 1.5 Autumn ground leaves and leaf piles (behind the falling leaves)
+            if (_currentEffect == EffectType.AutumnLeaves || _leafManager.HasItems)
+            {
+                _leafManager.Draw(g);
+            }
+
+            // 1.6 Rainbow, puddles, ripples and standing buckets
+            if (_currentEffect == EffectType.Rain || _rainManager.HasItems)
+            {
+                _rainManager.Draw(g);
+            }
+
             // 2. Draw All Falling Particles across the entire screen
             for (int i = 0; i < _particles.Count; i++)
             {
@@ -1064,6 +1142,16 @@ namespace BoWeather.Particles
                         DrawFirefly(g, p);
                         break;
                 }
+            }
+
+            // 3. Rake / shovel / blower held at the cursor
+            if (_currentEffect == EffectType.AutumnLeaves)
+            {
+                _leafManager.DrawToolOverlay(g);
+            }
+            else if (_currentEffect == EffectType.Rain)
+            {
+                _rainManager.DrawToolOverlay(g);
             }
         }
 

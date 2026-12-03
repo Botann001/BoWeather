@@ -279,7 +279,17 @@ namespace BoWeather
 
         public bool IsPrimary { get { return _isPrimary; } }
         public IList<OverlayForm> SecondaryOverlays { get { return _secondaryOverlays.AsReadOnly(); } }
-        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting; } }
+        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting || _isLeafInteracting || _isRainInteracting; } }
+        private bool _isRainInteracting = false;
+        private bool _rainConsumedDown = false;
+
+        /// <summary>Runs an action while this overlay's interaction lock is held (UI panels changing scene state).</summary>
+        public void RunLocked(Action action)
+        {
+            lock (_interactionLock) { action(); }
+        }
+        private bool _isLeafInteracting = false;
+        private bool _leafConsumedDown = false;
         public ParticleSystem Particles { get { return _particleSystem; } }
         public WindowManager WindowMgr { get { return _windowManager; } }
         public ChristmasManager Christmas { get { return _particleSystem != null ? _particleSystem.Christmas : null; } }
@@ -758,6 +768,8 @@ namespace BoWeather
         {
             try
             {
+                UpdateLeafToolbar();
+
                 if (_isPaused) return;
 
                 // Auto-pause when a fullscreen game is active
@@ -831,6 +843,16 @@ namespace BoWeather
                 if (_particleSystem.Christmas != null)
                 {
                     _particleSystem.Christmas.UpdateHover(mouseX, mouseY);
+                }
+
+                // Safety net: if a mouse-up was missed, never leave the rake/shovel/blower stuck on
+                if (!_isLeafInteracting && _particleSystem.Leaves.IsToolActive)
+                {
+                    _particleSystem.Leaves.CancelTool();
+                }
+                if (!_isRainInteracting && _particleSystem.Rain.IsToolActive)
+                {
+                    _particleSystem.Rain.CancelTool();
                 }
 
                 _particleSystem.Update(_windowManager, mouseX, mouseY, isMouseDown);
@@ -948,7 +970,9 @@ namespace BoWeather
         {
             try
             {
-                if (nCode >= 0 && !_isPaused && _particleSystem != null && _particleSystem.CurrentEffect == EffectType.Snow)
+                if (nCode >= 0 && !_isPaused && _particleSystem != null &&
+                    (_particleSystem.CurrentEffect == EffectType.Snow || _particleSystem.CurrentEffect == EffectType.AutumnLeaves ||
+                     _particleSystem.CurrentEffect == EffectType.Rain))
                 {
                     int msg = wParam.ToInt32();
 
@@ -1007,6 +1031,8 @@ namespace BoWeather
                             target._isHookInteracting = false;
                             target._isChristmasInteracting = false;
                             target._isRightClickInteracting = false;
+                            target._isLeafInteracting = false;
+                            target._isRainInteracting = false;
                             _activeHookOverlay = null;
                             _hookHasActiveDrag = false;
                         }
@@ -1202,6 +1228,155 @@ namespace BoWeather
             return true;
         }
 
+        /// <summary>Autumn mode: rake / shovel / blower with the left button, right-click bursts a leaf pile.</summary>
+        private bool ProcessLeafHookEvent(int msg, MSLLHOOKSTRUCT hook, int mouseX, int mouseY)
+        {
+            LeafManager leaves = _particleSystem.Leaves;
+            if (leaves == null) return false;
+
+            if (msg == WM_LBUTTONDOWN)
+            {
+                LeafTool tool = LeafTools.Current;
+                if (tool == LeafTool.Hand) return false;
+
+                IntPtr wnd = WindowFromPoint(hook.pt);
+                LeafPile pileHit = leaves.HitPile(mouseX, mouseY);
+                // Blower and shovel also work on leaves lying on top of a window (titlebar / tabs)
+                bool onWindowLeaves = (tool == LeafTool.Blower || tool == LeafTool.Shovel) && leaves.HasWindowLeavesNear(mouseX, mouseY);
+                // Only start on the desktop / taskbar, on a leaf pile, or on leaves on a window ledge
+                if (!IsDesktopOrTaskbarWindow(wnd) && pileHit == null && !onWindowLeaves) return false;
+
+                if (leaves.BeginTool(tool, mouseX, mouseY, _windowManager))
+                {
+                    _isLeafInteracting = true;
+                    // Swallow the click so it doesn't select a tab or drag the window underneath
+                    _leafConsumedDown = IsDesktopWindow(wnd) || pileHit != null || onWindowLeaves;
+                    return _leafConsumedDown;
+                }
+                return false;
+            }
+            else if (msg == WM_MOUSEMOVE)
+            {
+                if (_isLeafInteracting) leaves.MoveTool(mouseX, mouseY, _windowManager);
+            }
+            else if (msg == WM_LBUTTONUP)
+            {
+                if (_isLeafInteracting)
+                {
+                    _isLeafInteracting = false;
+                    leaves.EndTool(mouseX, mouseY, _windowManager);
+                    bool consume = _leafConsumedDown;
+                    _leafConsumedDown = false;
+                    return consume;
+                }
+            }
+            else if (msg == WM_RBUTTONDOWN)
+            {
+                LeafPile pile = leaves.HitPile(mouseX, mouseY);
+                if (pile != null)
+                {
+                    _isRightClickInteracting = true;
+                    leaves.Burst(pile);
+                    return true; // no desktop context menu
+                }
+            }
+            else if (msg == WM_RBUTTONUP)
+            {
+                if (_isRightClickInteracting)
+                {
+                    _isRightClickInteracting = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Season tools (picked in the Control Center) only exist in their season: go back to the hand otherwise.</summary>
+        private void UpdateLeafToolbar()
+        {
+            if (!_isPrimary || _particleSystem == null) return;
+            if (_particleSystem.CurrentEffect != EffectType.AutumnLeaves && LeafTools.Current != LeafTool.Hand)
+            {
+                LeafTools.Current = LeafTool.Hand;
+            }
+            if (_particleSystem.CurrentEffect != EffectType.Rain && RainTools.Current != RainTool.Hand)
+            {
+                RainTools.Current = RainTool.Hand;
+            }
+        }
+
+        /// <summary>
+        /// Rain mode. Hand: drag a standing bucket. Bucket: hold to pour. Mop: hold and drag over puddles.
+        /// Right-click a standing bucket: pour it out, or remove it when empty.
+        /// </summary>
+        private bool ProcessRainHookEvent(int msg, MSLLHOOKSTRUCT hook, int mouseX, int mouseY)
+        {
+            RainManager rain = _particleSystem.Rain;
+            if (rain == null) return false;
+
+            if (msg == WM_LBUTTONDOWN)
+            {
+                RainTool tool = RainTools.Current;
+                IntPtr wnd = WindowFromPoint(hook.pt);
+                PlacedBucket bucketHit = rain.HitBucket(mouseX, mouseY);
+
+                RainCharacter charHit = (tool == RainTool.Hand && bucketHit == null) ? rain.HitCharacter(mouseX, mouseY) : null;
+                if (tool == RainTool.Hand && bucketHit == null && charHit == null) return false;
+                if (tool == RainTool.Umbrella) return false;
+                // Pouring and mopping start on the desktop / taskbar; a standing bucket can be grabbed anywhere
+                if (tool != RainTool.Hand && !IsDesktopOrTaskbarWindow(wnd)) return false;
+
+                if (rain.BeginTool(tool, mouseX, mouseY, _windowManager))
+                {
+                    _isRainInteracting = true;
+                    _rainConsumedDown = IsDesktopWindow(wnd) || bucketHit != null || charHit != null;
+                    return _rainConsumedDown;
+                }
+                return false;
+            }
+            else if (msg == WM_MOUSEMOVE)
+            {
+                if (_isRainInteracting) rain.MoveTool(mouseX, mouseY, _windowManager);
+            }
+            else if (msg == WM_LBUTTONUP)
+            {
+                if (_isRainInteracting)
+                {
+                    _isRainInteracting = false;
+                    rain.EndTool(mouseX, mouseY, _windowManager);
+                    bool consume = _rainConsumedDown;
+                    _rainConsumedDown = false;
+                    return consume;
+                }
+            }
+            else if (msg == WM_RBUTTONDOWN)
+            {
+                PlacedBucket b = rain.HitBucket(mouseX, mouseY);
+                if (b != null)
+                {
+                    _isRightClickInteracting = true;
+                    rain.EmptyOrRemoveBucket(b);
+                    return true; // no desktop context menu
+                }
+                RainCharacter ch = rain.HitCharacter(mouseX, mouseY);
+                if (ch != null)
+                {
+                    _isRightClickInteracting = true;
+                    rain.SendHome(ch);
+                    return true;
+                }
+            }
+            else if (msg == WM_RBUTTONUP)
+            {
+                if (_isRightClickInteracting)
+                {
+                    _isRightClickInteracting = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private bool ProcessHookMouseEvent(int msg, MSLLHOOKSTRUCT hook)
         {
             Rectangle bounds = _cachedBounds;
@@ -1209,6 +1384,15 @@ namespace BoWeather
             int tbTop = _taskbarTop;
             int mouseX = hook.pt.x - bounds.Left;
             int mouseY = hook.pt.y - bounds.Top;
+
+            if (_particleSystem.CurrentEffect == EffectType.AutumnLeaves)
+            {
+                return ProcessLeafHookEvent(msg, hook, mouseX, mouseY);
+            }
+            if (_particleSystem.CurrentEffect == EffectType.Rain)
+            {
+                return ProcessRainHookEvent(msg, hook, mouseX, mouseY);
+            }
 
             if (msg == WM_LBUTTONDOWN)
             {
