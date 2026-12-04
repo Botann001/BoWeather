@@ -908,6 +908,61 @@ namespace BoWeather.Particles
             }
         }
 
+        /// <summary>True while a character or standing bucket is being dragged (can move to another monitor).</summary>
+        public bool HasTransferableDrag
+        {
+            get { return (_dragChar != null && _charDragging) || _dragBucket != null; }
+        }
+
+        /// <summary>
+        /// The cursor carried a dragged character or bucket onto another monitor: hand it to that monitor's
+        /// RainManager, which continues the drag. dstX / dstY are the cursor in the other monitor's coordinates.
+        /// </summary>
+        public bool TransferDragTo(RainManager dst, float dstX, float dstY)
+        {
+            if (dst == null || dst == this || dst._fadingAll) return false;
+
+            if (_dragChar != null && _charDragging)
+            {
+                if (dst.CharacterCount >= MaxCharacters) return false;
+                RainCharacter c = _dragChar;
+                _characters.Remove(c);
+                _dragChar = null;
+                _charDragging = false;
+                _toolDown = false;
+
+                c.Window = IntPtr.Zero;
+                c.LastBucket = null;
+                c.X = dstX - c.GrabOffsetX;
+                c.Y = dstY - c.GrabOffsetY;
+                dst._characters.Add(c);
+                dst._dragChar = c;
+                dst._charDragging = true;
+                dst._pressX = dstX; dst._pressY = dstY;
+                dst._toolX = dstX; dst._toolY = dstY; dst._prevToolX = dstX;
+                return true;
+            }
+
+            if (_dragBucket != null)
+            {
+                if (dst._buckets.Count >= MaxPlacedBuckets) return false;
+                PlacedBucket b = _dragBucket;
+                _buckets.Remove(b);
+                _dragBucket = null;
+                _toolDown = false;
+
+                b.Window = IntPtr.Zero;
+                b.X = dstX - b.GrabOffsetX;
+                b.Y = dstY - b.GrabOffsetY;
+                dst._buckets.Add(b);
+                dst._dragBucket = b;
+                dst._dragVx = _dragVx;
+                dst._toolX = dstX; dst._toolY = dstY; dst._prevToolX = dstX;
+                return true;
+            }
+            return false;
+        }
+
         public void EndTool(float x, float y, WindowManager winMgr)
         {
             MoveTool(x, y, winMgr);

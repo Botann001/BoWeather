@@ -719,51 +719,6 @@ namespace BoWeather
             }
         }
 
-        private bool CheckIfFullscreenGameActive()
-        {
-            IntPtr fgWnd = GetForegroundWindow();
-            if (fgWnd == IntPtr.Zero || fgWnd == this.Handle)
-            {
-                return false;
-            }
-
-            IntPtr root = GetAncestor(fgWnd, GA_ROOT);
-            if (root == IntPtr.Zero) root = fgWnd;
-            if (root == this.Handle) return false;
-
-            // Ignore desktop background, taskbar, and shell flyouts
-            GetClassName(root, _fgClassBuffer, _fgClassBuffer.Capacity);
-            string cls = _fgClassBuffer.ToString();
-            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
-                cls.Contains("ControlCenter") || cls.Contains("Flyout") || cls.Contains("Island") ||
-                cls == "Windows.UI.Core.CoreWindow")
-            {
-                return false;
-            }
-
-            RECT rect;
-            int hr = DwmGetWindowAttribute(root, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT)));
-            if (hr != 0)
-            {
-                if (!GetWindowRect(root, out rect)) return false;
-            }
-
-            Screen scr = Screen.FromHandle(root);
-            if (scr == null) scr = Screen.PrimaryScreen;
-            Rectangle scrBounds = scr.Bounds;
-
-            // In Windows, a fullscreen game covers the entire physical monitor (taskbar hidden)
-            if (rect.Left <= scrBounds.Left + 5 &&
-                rect.Top <= scrBounds.Top + 5 &&
-                rect.Right >= scrBounds.Right - 5 &&
-                rect.Bottom >= scrBounds.Bottom - 5)
-            {
-                return true;
-            }
-
-            return false;
-        }
-
         private void OnRenderTick(object sender, EventArgs e)
         {
             try
@@ -772,41 +727,73 @@ namespace BoWeather
 
                 if (_isPaused) return;
 
-                // Auto-pause when a fullscreen game is active
-                if (_autoPauseOnFullscreenGame && CheckIfFullscreenGameActive())
+                // Auto-pause per monitor: only the monitor showing a fullscreen game / video goes quiet
+                List<OverlayForm> overlays = AllOverlays();
+                bool[] fullscreen = DetectFullscreenMonitors(overlays);
+
+                for (int i = 0; i < overlays.Count; i++)
                 {
-                    if (!_wasAutoPaused)
+                    OverlayForm o = overlays[i];
+                    if (o.IsDisposed) continue;
+                    if (o != this) SyncSettingsTo(o);
+
+                    if (fullscreen[i])
                     {
-                        _wasAutoPaused = true;
-                        ClearAndRenderEmpty();
-                        for (int i = 0; i < _secondaryOverlays.Count; i++)
+                        if (!o._wasAutoPaused)
                         {
-                            _secondaryOverlays[i].ClearAndRenderEmpty();
+                            o._wasAutoPaused = true;
+                            o.ClearAndRenderEmpty();
                         }
-                        if (TrayManager != null) TrayManager.OnFullscreenStateChanged(true);
+                        continue; // 0% CPU, 0% GPU on that monitor while the game / film plays
                     }
-                    return; // 0% CPU, 0% GPU while playing games!
+                    o._wasAutoPaused = false;
+                    o.RenderFrame();
                 }
 
-                if (_wasAutoPaused)
-                {
-                    _wasAutoPaused = false;
-                    if (TrayManager != null) TrayManager.OnFullscreenStateChanged(false);
-                }
-
-                RenderFrame();
-
-                for (int i = 0; i < _secondaryOverlays.Count; i++)
-                {
-                    OverlayForm sec = _secondaryOverlays[i];
-                    if (sec != null && !sec.IsDisposed)
-                    {
-                        SyncSettingsTo(sec);
-                        sec.RenderFrame();
-                    }
-                }
+                // The floating Control Center pill hides while its own monitor is fullscreen
+                UpdateWidgetForFullscreen(overlays, fullscreen);
             }
             catch { }
+        }
+
+        private bool[] _fullscreenCache = new bool[0];
+        private int _fullscreenScanCounter = 0;
+        private bool _widgetHiddenForFullscreen = false;
+
+        /// <summary>For each overlay (same order as AllOverlays), whether its monitor shows a fullscreen window.
+        /// Rescanned about 6 times a second; all false when auto-pause is turned off.</summary>
+        private bool[] DetectFullscreenMonitors(List<OverlayForm> overlays)
+        {
+            if (!_autoPauseOnFullscreenGame) return new bool[overlays.Count];
+            if (_fullscreenCache.Length != overlays.Count || ++_fullscreenScanCounter >= 10)
+            {
+                _fullscreenScanCounter = 0;
+                Rectangle[] monitors = new Rectangle[overlays.Count];
+                for (int i = 0; i < overlays.Count; i++) monitors[i] = overlays[i]._cachedBounds;
+                try { _fullscreenCache = FullscreenDetector.Scan(monitors); }
+                catch { _fullscreenCache = new bool[overlays.Count]; }
+            }
+            return _fullscreenCache;
+        }
+
+        private void UpdateWidgetForFullscreen(List<OverlayForm> overlays, bool[] fullscreen)
+        {
+            if (TrayManager == null) return;
+            bool hide = false;
+            FloatingWidgetForm widget = TrayManager.WidgetForm;
+            Point probe = (widget != null && !widget.IsDisposed)
+                ? new Point(widget.Left + widget.Width / 2, widget.Top + widget.Height / 2)
+                : new Point(_cachedBounds.Left + 10, _cachedBounds.Top + 10);
+            for (int i = 0; i < overlays.Count; i++)
+            {
+                Rectangle ob = overlays[i]._cachedBounds;
+                if (fullscreen[i] && ob.Contains(probe)) hide = true;
+            }
+            if (hide != _widgetHiddenForFullscreen)
+            {
+                _widgetHiddenForFullscreen = hide;
+                TrayManager.OnFullscreenStateChanged(hide);
+            }
         }
 
         internal void ClearAndRenderEmpty()
@@ -1001,9 +988,15 @@ namespace BoWeather
                         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                     }
 
+                    // A monitor paused for a fullscreen game / film: clicks go straight to it, never to hidden snow
+                    if (target._wasAutoPaused && !target.IsInteracting)
+                    {
+                        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                    }
+
                     // Each monitor has its own overlay and SnowballManager. When a dragged snowball/snowman
                     // is carried onto another monitor, hand it over so that monitor draws and owns it.
-                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting))
+                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting || target._isRainInteracting))
                     {
                         OverlayForm dest = FindOverlayAt(hook.pt.x, hook.pt.y);
                         if (dest != null && dest != target && !dest.IsDisposed && TryTransferDrag(target, dest, hook.pt))
@@ -1093,6 +1086,7 @@ namespace BoWeather
                 if (!dstEntered) return false;
 
                 if (dst.IsInteracting) return false;
+                if (dst._wasAutoPaused) return false;   // don't drop things onto a monitor hidden behind a fullscreen film
 
                 Rectangle db = dst._cachedBounds;
                 float dstX = pt.x - db.Left;
@@ -1104,6 +1098,18 @@ namespace BoWeather
                     src._isHookInteracting = false;
                     dst._particleSystem.Snowballs.AdoptDraggedBall(ball, dstX, dstY);
                     dst._isHookInteracting = true;
+                    return true;
+                }
+
+                RainManager srcRain = src._particleSystem.Rain;
+                RainManager dstRain = dst._particleSystem.Rain;
+                if (src._isRainInteracting && srcRain != null && dstRain != null && srcRain.HasTransferableDrag &&
+                    srcRain.TransferDragTo(dstRain, dstX, dstY))
+                {
+                    src._isRainInteracting = false;
+                    src._rainConsumedDown = false;
+                    dst._isRainInteracting = true;
+                    dst._rainConsumedDown = true;
                     return true;
                 }
 
