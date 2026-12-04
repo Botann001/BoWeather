@@ -19,6 +19,15 @@ namespace BoWeather.Particles
         public float CanopyTop;
         public float CanopyRim;
         public float CanopyHalfW;
+        public bool HasNet;         // butterfly net in the picture (found from its green rim)
+        public float NetRimX, NetRimY;   // rim centre, relative to (X, feet): where it catches
+        public float NetBagX, NetBagY;   // inside the mesh bag: where caught fireflies glow
+
+        public bool HasJar;         // holding a glass jar (jar_carry_*): where its fireflies glow
+        public float JarX, JarY;
+
+        // Light from a firefly jar falling on the character (built on first use): [0] = jar on the left, [1] = on the right
+        public Bitmap[] JarLit;
     }
 
     public class CharacterSpriteSet
@@ -39,6 +48,42 @@ namespace BoWeather.Particles
         // Optional, for walking / standing under the other character's umbrella
         public CharacterFrame[] WalkNoUmbrellaRight, WalkNoUmbrellaLeft;
         public CharacterFrame StandNoUmbrellaRight, StandNoUmbrellaLeft;
+
+        // Bus stop poses (umbrella closed): standing side-on, standing facing the viewer, sitting on the bench
+        public CharacterFrame ShelterSideRight, ShelterSideLeft;
+        public CharacterFrame ShelterFrontRight, ShelterFrontLeft;
+        public CharacterFrame SitRight, SitLeft;
+        public bool HasShelter, HasSit;
+
+        // Without an umbrella, facing the viewer (stand_idle): firefly nights
+        public CharacterFrame StandFrontRight, StandFrontLeft;
+        public bool HasStandFront;
+        // Without an umbrella: waving and being carried by the mouse (firefly nights)
+        public CharacterFrame WaveNoUmbrellaRight, WaveNoUmbrellaLeft;
+        public CharacterFrame HeldNoUmbrellaRight, HeldNoUmbrellaLeft;
+        public bool HasWaveNoUmbrella, HasHeldNoUmbrella;
+
+        // Catching fireflies with a butterfly net (catch_net_*): stand, swing start / mid / end, look inside.
+        // HasNet only when all five exist. Walking with the net (catch_net_walk_right_1..6) is optional.
+        public CharacterFrame NetStandRight, NetStandLeft, NetLookRight, NetLookLeft;
+        public CharacterFrame[] NetSwingRight, NetSwingLeft;
+        public CharacterFrame[] NetWalkRight, NetWalkLeft;
+        public bool HasNet;
+
+        // Optional: crouching to look into a standing jar (jar_look); otherwise the side-on standing pose
+        public CharacterFrame JarLookRight, JarLookLeft;
+        public bool HasJarLook;
+
+        // Carrying a standing jar somewhere else (jar_carry_walk_right_1..6 + jar_carry_stand), opening its lid
+        // (jar_open), watching the fireflies fly away (look_up_noumbrella). Has* false when missing.
+        public CharacterFrame[] JarCarryWalkRight, JarCarryWalkLeft;
+        public CharacterFrame JarCarryStandRight, JarCarryStandLeft;
+        public bool HasJarCarry;
+        public CharacterFrame JarOpenRight, JarOpenLeft;
+        public bool HasJarOpen;
+        public float JarOpenReach;           // jar centre distance in front of the character while opening it
+        public CharacterFrame LookUpNightRight, LookUpNightLeft;
+        public bool HasLookUpNight;
     }
     /// <summary>
     /// Loads the rain characters from assets/characters/&lt;kind&gt;/ (walk_right_1..6, idle, look_back,
@@ -137,9 +182,52 @@ namespace BoWeather.Particles
         {
             public Rectangle Body;      // opaque pixels
             public Rectangle Canopy;    // blue umbrella pixels (Width = 0 if none)
+            public bool HasNet;
+            public PointF NetRim, NetBag;   // source pixels
+            public bool HasJar;
+            public PointF JarPt;            // middle of a held jar's glass (source pixels)
         }
 
-        private static Scan ScanImage(Bitmap src)
+        /// <summary>
+        /// Finds a butterfly net: the centre of its green rim, and a point inside the grey mesh bag
+        /// (halfway between the rim centre and the middle of the mesh near it).
+        /// </summary>
+        private static void ScanNet(int[] px, int w, int h, ref Scan s)
+        {
+            long gx = 0, gy = 0;
+            int gn = 0;
+            for (int i = 0; i < px.Length; i++)
+            {
+                int p = px[i];
+                if (((p >> 24) & 255) < 100) continue;
+                int R = (p >> 16) & 255, G = (p >> 8) & 255, B = p & 255;
+                if (G > R + 40 && G > B + 30) { gx += i % w; gy += i / w; gn++; }
+            }
+            if (gn < 150) return;
+            float rx = gx / (float)gn, ry = gy / (float)gn;
+            long mx = 0, my = 0;
+            int mn = 0;
+            int x0 = Math.Max(0, (int)rx - 90), x1 = Math.Min(w - 1, (int)rx + 90);
+            int y0 = Math.Max(0, (int)ry - 90), y1 = Math.Min(h - 1, (int)ry + 90);
+            for (int y = y0; y <= y1; y++)
+            {
+                for (int x = x0; x <= x1; x++)
+                {
+                    if ((x - rx) * (x - rx) + (y - ry) * (y - ry) > 90f * 90f) continue;
+                    int p = px[y * w + x];
+                    if (((p >> 24) & 255) < 30) continue;
+                    int R = (p >> 16) & 255, G = (p >> 8) & 255, B = p & 255;
+                    int hi = Math.Max(R, Math.Max(G, B)), lo = Math.Min(R, Math.Min(G, B));
+                    if (hi - lo < 22 && hi > 90 && hi < 238) { mx += x; my += y; mn++; }
+                }
+            }
+            float bx = mn > 0 ? mx / (float)mn : rx, by = mn > 0 ? my / (float)mn : ry;
+            s.HasNet = true;
+            s.NetRim = new PointF(rx, ry);
+            s.NetBag = new PointF((rx + bx) * 0.5f, (ry + by) * 0.5f);
+        }
+
+        private static Scan ScanImage(Bitmap src, int jarSide = 0)
         {
             int w = src.Width, h = src.Height;
             int[] px = new int[w * h];
@@ -176,6 +264,8 @@ namespace BoWeather.Particles
             Scan s = new Scan();
             s.Body = (r < 0) ? new Rectangle(0, 0, w, h) : Rectangle.FromLTRB(l, t, r + 1, bo + 1);
             s.Canopy = (ur < 0) ? Rectangle.Empty : Rectangle.FromLTRB(ul, ut, ur + 1, ub + 1);
+            ScanNet(px, w, h, ref s);
+            if (jarSide != 0) ScanJar(px, w, jarSide, ref s);
             return s;
         }
 
@@ -191,6 +281,22 @@ namespace BoWeather.Particles
             int[] px = new int[w * h];
             Marshal.Copy(d.Scan0, px, 0, px.Length);
             int y0 = Math.Max(0, body.Bottom - (int)(body.Height * 0.045f));
+            // Short poses (crouching) have a shadow taller than 4.5% of the body: extend the band up while the rows are still shadow
+            int yMin = body.Height < h * 0.45f ? Math.Max(0, body.Bottom - (int)(body.Height * 0.12f)) : y0;
+            while (y0 > yMin)
+            {
+                int light = 0;
+                for (int x = body.Left; x < body.Right; x++)
+                {
+                    int p = px[(y0 - 1) * w + x];
+                    if (((p >> 24) & 255) < 150) continue;
+                    int R = (p >> 16) & 255, G = (p >> 8) & 255, B = p & 255;
+                    int mx = Math.Max(R, Math.Max(G, B)), mn = Math.Min(R, Math.Min(G, B));
+                    if (mn > 170 && mx - mn < 28) light++;
+                }
+                if (light < 6) break;
+                y0--;
+            }
             for (int y = y0; y < Math.Min(h, body.Bottom + 1); y++)
             {
                 for (int x = body.Left; x < body.Right; x++)
@@ -213,13 +319,41 @@ namespace BoWeather.Particles
         }
 
         /// <summary>
+        /// Some generated poses keep a patch of the white background between the legs. Pure white,
+        /// colourless pixels in the leg area (below the hips, above the shadow) are made transparent.
+        /// </summary>
+        private static void ClearLegGap(Bitmap b, Rectangle body)
+        {
+            int w = b.Width, h = b.Height;
+            int y0 = body.Top + (int)(body.Height * 0.72f);
+            int y1 = body.Bottom - (int)(body.Height * 0.05f);
+            if (y1 <= y0) return;
+            BitmapData d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            int[] px = new int[w * h];
+            Marshal.Copy(d.Scan0, px, 0, px.Length);
+            for (int y = y0; y < y1 && y < h; y++)
+            {
+                for (int x = body.Left; x < body.Right && x < w; x++)
+                {
+                    int p = px[y * w + x];
+                    if (((p >> 24) & 255) < 200) continue;
+                    int R = (p >> 16) & 255, G = (p >> 8) & 255, B = p & 255;
+                    int mx = Math.Max(R, Math.Max(G, B)), mn = Math.Min(R, Math.Min(G, B));
+                    if (mn > 236 && mx - mn < 12) px[y * w + x] = 0;
+                }
+            }
+            Marshal.Copy(px, 0, d.Scan0, px.Length);
+            b.UnlockBits(d);
+        }
+
+        /// <summary>
         /// Scales the region <paramref name="region"/> of src so the body is DisplayHeight tall.
         /// anchorX is the source x that becomes the character's X.
         /// </summary>
-        private static CharacterFrame Build(Bitmap src, Rectangle region, float s, float anchorX, Rectangle canopy, bool mirror)
+        private static CharacterFrame Build(Bitmap src, Rectangle region, float s, float anchorX, Rectangle canopy, bool mirror, float sx = 1f)
         {
             int pad = 2;
-            int dw = (int)Math.Ceiling(region.Width * s) + pad * 2;
+            int dw = (int)Math.Ceiling(region.Width * s * sx) + pad * 2;
             int dh = (int)Math.Ceiling(region.Height * s) + pad * 2;
 
             Bitmap dst = new Bitmap(dw, dh, PixelFormat.Format32bppPArgb);
@@ -234,32 +368,133 @@ namespace BoWeather.Particles
                     g.TranslateTransform(dw, 0f);
                     g.ScaleTransform(-1f, 1f);
                 }
-                g.DrawImage(src, new RectangleF(pad, pad, region.Width * s, region.Height * s), region, GraphicsUnit.Pixel);
+                g.DrawImage(src, new RectangleF(pad, pad, region.Width * s * sx, region.Height * s), region, GraphicsUnit.Pixel);
             }
 
             CharacterFrame f = new CharacterFrame();
             f.Image = dst;
-            float ax = pad + (anchorX - region.Left) * s;
+            float ax = pad + (anchorX - region.Left) * s * sx;
             f.OffsetX = mirror ? dw - ax : ax;
             f.OffsetY = pad + region.Height * s;   // feet (bottom of the body, incl. the drawn shadow)
 
             if (canopy.Width > 0)
             {
                 float feetSrc = region.Bottom;
-                float cx = (canopy.Left + canopy.Width * 0.5f - anchorX) * s;
+                float cx = (canopy.Left + canopy.Width * 0.5f - anchorX) * s * sx;
                 f.HasCanopy = true;
                 f.CanopyCx = mirror ? -cx : cx;
-                f.CanopyHalfW = canopy.Width * 0.5f * s;
+                f.CanopyHalfW = canopy.Width * 0.5f * s * sx;
                 f.CanopyTop = (canopy.Top - feetSrc) * s;
                 f.CanopyRim = (canopy.Bottom - feetSrc) * s;
             }
             return f;
         }
 
+        /// <summary>Copies the net found in the source picture into the frame (display units, relative to X / feet).</summary>
+        private static CharacterFrame WithNet(CharacterFrame f, Scan sc, Rectangle region, float s, float anchorX, bool mirror)
+        {
+            if (!sc.HasNet) return f;
+            float feetSrc = region.Bottom;
+            float rx = (sc.NetRim.X - anchorX) * s, bx = (sc.NetBag.X - anchorX) * s;
+            f.HasNet = true;
+            f.NetRimX = mirror ? -rx : rx;
+            f.NetBagX = mirror ? -bx : bx;
+            f.NetRimY = (sc.NetRim.Y - feetSrc) * s;
+            f.NetBagY = (sc.NetBag.Y - feetSrc) * s;
+            return f;
+        }
+
+        /// <summary>Copies the net and the held jar found in the source picture into the frame (display units, relative to X / feet).</summary>
+        private static CharacterFrame WithExtras(CharacterFrame f, Scan sc, Rectangle region, float s, float anchorX, bool mirror)
+        {
+            WithNet(f, sc, region, s, anchorX, mirror);
+            if (!sc.HasJar) return f;
+            float jx = (sc.JarPt.X - anchorX) * s;
+            f.HasJar = true;
+            f.JarX = mirror ? -jx : jx;
+            f.JarY = (sc.JarPt.Y - region.Bottom) * s;
+            return f;
+        }
+
+        /// <summary>
+        /// Finds a glass jar held in front of the chest: light, slightly cool pixels on the facing side
+        /// (jarSide +1 = right), between 20% and 62% of the body height from the top. JarPt = their centre.
+        /// </summary>
+        private static void ScanJar(int[] px, int w, int jarSide, ref Scan s)
+        {
+            Rectangle body = s.Body;
+            int cx = body.Left + body.Width / 2;
+            int x0 = jarSide > 0 ? cx : body.Left, x1 = jarSide > 0 ? body.Right : cx;
+            int y0 = body.Top + (int)(body.Height * 0.2f), y1 = body.Top + (int)(body.Height * 0.62f);
+            long sx = 0, sy = 0;
+            int n = 0;
+            for (int y = y0; y < y1; y++)
+            {
+                for (int x = x0; x < x1; x++)
+                {
+                    int p = px[y * w + x];
+                    if (((p >> 24) & 255) < 200) continue;
+                    int R = (p >> 16) & 255, G = (p >> 8) & 255, B = p & 255;
+                    if (R > 200 && G > 212 && B > 218 && B - R >= 6 && B - R <= 35) { sx += x; sy += y; n++; }
+                }
+            }
+            if (n < 60) return;
+            s.HasJar = true;
+            s.JarPt = new PointF(sx / (float)n, sy / (float)n);
+        }
+
+        /// <summary>
+        /// The firefly-green light a jar standing at the character's feet throws on them: the character's
+        /// silhouette in light green, strongest on the side facing the jar and low down, fading upwards.
+        /// side: -1 = jar on the left, +1 = on the right. Built once per frame and side, then cached.
+        /// </summary>
+        public static Bitmap JarLitOverlay(CharacterFrame f, int side)
+        {
+            if (f == null || f.Image == null) return null;
+            if (f.JarLit == null) f.JarLit = new Bitmap[2];
+            int k = side > 0 ? 1 : 0;
+            if (f.JarLit[k] != null) return f.JarLit[k];
+
+            int w = f.Image.Width, h = f.Image.Height;
+            int[] px = new int[w * h];
+            using (Bitmap copy = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(copy)) g.DrawImageUnscaled(f.Image, 0, 0);
+                BitmapData d = copy.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(d.Scan0, px, 0, px.Length);
+                copy.UnlockBits(d);
+            }
+            float lightY = f.OffsetY - 24f;   // about the middle of the jar
+            for (int y = 0; y < h; y++)
+            {
+                float fy = 1f - Math.Abs(y - lightY) / 85f;
+                fy = 0.08f + 0.92f * Math.Max(0f, Math.Min(1f, fy)) * Math.Max(0f, Math.Min(1f, fy));
+                for (int x = 0; x < w; x++)
+                {
+                    int i = y * w + x;
+                    int a = (px[i] >> 24) & 255;
+                    if (a < 8) { px[i] = 0; continue; }
+                    float u = w > 1 ? x / (float)(w - 1) : 0.5f;
+                    float fx = 0.15f + 0.85f * (float)Math.Pow(side > 0 ? u : 1f - u, 2.0);
+                    int na = (int)(a * fx * fy * 0.5f);
+                    px[i] = (na << 24) | (215 << 16) | (255 << 8) | 140;
+                }
+            }
+            Bitmap o = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            BitmapData od = o.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            Marshal.Copy(px, 0, od.Scan0, px.Length);
+            o.UnlockBits(od);
+            f.JarLit[k] = o;
+            return o;
+        }
+
         /// <summary>Scale and anchor of the walk cycle; every image on the same canvas size reuses them.</summary>
         private class LoadContext
         {
+            public string Kind;
             public string Dir;
+            public float SqueezeX = 1f;     // horizontal correction for a pose drawn too wide (1 = none)
+            public bool DetectJar;          // look for a held glass jar in front of the chest (jar_carry_* pictures)
             public Size Canvas;
             public float Scale;
             public float AnchorX;
@@ -291,7 +526,7 @@ namespace BoWeather.Particles
         {
             using (Bitmap b = new Bitmap(file))
             {
-                Scan sc = ScanImage(b);
+                Scan sc = ScanImage(b, ctx.DetectJar ? (isLeftFile ? -1 : 1) : 0);
                 float s, anchorX;
                 if (b.Width == ctx.Canvas.Width && b.Height == ctx.Canvas.Height)
                 {
@@ -305,7 +540,8 @@ namespace BoWeather.Particles
                 }
                 using (Bitmap fixedImg = WithDarkShadow(b, sc.Body))
                 {
-                    return Build(fixedImg, sc.Body, s, anchorX, OpenCanopy(sc), mirror);
+                    ClearLegGap(fixedImg, sc.Body);
+                    return WithExtras(Build(fixedImg, sc.Body, s, anchorX, OpenCanopy(sc), mirror, ctx.SqueezeX), sc, sc.Body, s, anchorX, mirror);
                 }
             }
         }
@@ -317,9 +553,10 @@ namespace BoWeather.Particles
         private static bool LoadPose(LoadContext ctx, string name, out CharacterFrame right, out CharacterFrame left)
         {
             right = left = null;
-            string rf = FirstExisting(ctx.Dir, name + "_right.png", name + ".png");
+            string kp = ctx.Kind + "_" + name;   // also accept files named girl_xxx / boy_xxx
+            string rf = FirstExisting(ctx.Dir, name + "_right.png", name + ".png", kp + "_right.png", kp + ".png", name + "_right_" + ctx.Kind + ".png", name + "_" + ctx.Kind + ".png");
             if (rf == null) return false;
-            string lf = FirstExisting(ctx.Dir, name + "_left.png");
+            string lf = FirstExisting(ctx.Dir, name + "_left.png", kp + "_left.png", name + "_left_" + ctx.Kind + ".png");
             right = BuildPose(ctx, rf, false, false);
             left = lf != null ? BuildPose(ctx, lf, false, true) : BuildPose(ctx, rf, true, false);
             return true;
@@ -343,7 +580,7 @@ namespace BoWeather.Particles
                 for (int i = 0; i < WalkFrames; i++)
                 {
                     imgs[i] = new Bitmap(Path.Combine(ctx.Dir, rightPrefix + (i + 1) + ".png"));
-                    scans[i] = ScanImage(imgs[i]);
+                    scans[i] = ScanImage(imgs[i], ctx.DetectJar ? 1 : 0);
                     union = (i == 0) ? scans[i].Body : Rectangle.Union(union, scans[i].Body);
                     if (scans[i].Body.Width < scans[narrowest].Body.Width) narrowest = i;
                 }
@@ -360,8 +597,8 @@ namespace BoWeather.Particles
                 {
                     using (Bitmap fixedImg = WithDarkShadow(imgs[i], scans[i].Body))
                     {
-                        right[i] = Build(fixedImg, union, ctx.Scale, ctx.AnchorX, OpenCanopy(scans[i]), false);
-                        if (!hasLeft) left[i] = Build(fixedImg, union, ctx.Scale, ctx.AnchorX, OpenCanopy(scans[i]), true);
+                        right[i] = WithExtras(Build(fixedImg, union, ctx.Scale, ctx.AnchorX, OpenCanopy(scans[i]), false), scans[i], union, ctx.Scale, ctx.AnchorX, false);
+                        if (!hasLeft) left[i] = WithExtras(Build(fixedImg, union, ctx.Scale, ctx.AnchorX, OpenCanopy(scans[i]), true), scans[i], union, ctx.Scale, ctx.AnchorX, true);
                     }
                 }
                 if (hasLeft)
@@ -370,11 +607,11 @@ namespace BoWeather.Particles
                     {
                         using (Bitmap lb = new Bitmap(Path.Combine(ctx.Dir, leftPrefix + (i + 1) + ".png")))
                         {
-                            Scan ls = ScanImage(lb);
+                            Scan ls = ScanImage(lb, ctx.DetectJar ? -1 : 0);
                             Rectangle lunion = new Rectangle(lb.Width - union.Right, union.Top, union.Width, union.Height);
                             using (Bitmap fixedImg = WithDarkShadow(lb, ls.Body))
                             {
-                                left[i] = Build(fixedImg, lunion, ctx.Scale, lb.Width - ctx.AnchorX, OpenCanopy(ls), false);
+                                left[i] = WithExtras(Build(fixedImg, lunion, ctx.Scale, lb.Width - ctx.AnchorX, OpenCanopy(ls), false), ls, lunion, ctx.Scale, lb.Width - ctx.AnchorX, false);
                             }
                         }
                     }
@@ -392,6 +629,7 @@ namespace BoWeather.Particles
             string root = FindRoot();
             if (root == null) return null;
             LoadContext ctx = new LoadContext();
+            ctx.Kind = kind;
             ctx.Dir = Path.Combine(root, kind);
             if (!File.Exists(Path.Combine(ctx.Dir, "walk_right_1.png"))) return null;
 
@@ -425,6 +663,54 @@ namespace BoWeather.Particles
             {
                 set.StandNoUmbrellaRight = set.StandNoUmbrellaLeft = null;
             }
+
+            // Bus stop poses, with stand-ins (rainbow pose has the umbrella closed too)
+            set.HasShelter = LoadPose(ctx, "shelter_stand", out set.ShelterSideRight, out set.ShelterSideLeft);
+            if (!set.HasShelter) { set.ShelterSideRight = set.RainbowRight; set.ShelterSideLeft = set.RainbowLeft; }
+            if (!LoadPose(ctx, "shelter_stand_front", out set.ShelterFrontRight, out set.ShelterFrontLeft))
+            {
+                set.ShelterFrontRight = set.ShelterSideRight; set.ShelterFrontLeft = set.ShelterSideLeft;
+            }
+            set.HasStandFront = LoadPose(ctx, "stand_idle", out set.StandFrontRight, out set.StandFrontLeft);
+            set.HasWaveNoUmbrella = LoadPose(ctx, "wave_noumbrella", out set.WaveNoUmbrellaRight, out set.WaveNoUmbrellaLeft);
+            set.HasHeldNoUmbrella = LoadPose(ctx, "held_noumbrella", out set.HeldNoUmbrellaRight, out set.HeldNoUmbrellaLeft);
+
+            set.HasJarLook = LoadPose(ctx, "jar_look", out set.JarLookRight, out set.JarLookLeft)
+                || LoadPose(ctx, "crouch", out set.JarLookRight, out set.JarLookLeft);
+
+            // Carrying a jar, opening a jar, looking up at the fireflies flying away
+            ctx.DetectJar = true;
+            int n4;
+            bool carryWalk = LoadWalk(ctx, "jar_carry_walk_right_", "jar_carry_walk_left_", false, out set.JarCarryWalkRight, out set.JarCarryWalkLeft, out n4)
+                || LoadWalk(ctx, kind + "_jar_carry_walk_right_", kind + "_jar_carry_walk_left_", false, out set.JarCarryWalkRight, out set.JarCarryWalkLeft, out n4);
+            bool carryStand = LoadPose(ctx, "jar_carry_stand", out set.JarCarryStandRight, out set.JarCarryStandLeft);
+            ctx.DetectJar = false;
+            set.HasJarCarry = carryWalk && carryStand && set.HasJarLook && set.JarCarryStandRight.HasJar;
+            if (set.HasJarCarry) foreach (CharacterFrame cf in set.JarCarryWalkRight) if (!cf.HasJar) set.HasJarCarry = false;
+            set.HasJarOpen = set.HasJarLook && LoadPose(ctx, "jar_open", out set.JarOpenRight, out set.JarOpenLeft);
+            if (set.HasJarOpen) set.JarOpenReach = Math.Max(20f, set.JarOpenRight.Image.Width - set.JarOpenRight.OffsetX - 9f);
+            set.HasLookUpNight = LoadPose(ctx, "look_up_noumbrella", out set.LookUpNightRight, out set.LookUpNightLeft);
+
+            // Butterfly net (firefly nights)
+            set.NetSwingRight = new CharacterFrame[3];
+            set.NetSwingLeft = new CharacterFrame[3];
+            set.HasNet = LoadPose(ctx, "catch_net_stand", out set.NetStandRight, out set.NetStandLeft)
+                && LoadPose(ctx, "catch_net_swing_start", out set.NetSwingRight[0], out set.NetSwingLeft[0])
+                && LoadPose(ctx, "catch_net_swing_mid", out set.NetSwingRight[1], out set.NetSwingLeft[1])
+                && LoadPose(ctx, "catch_net_swing_end", out set.NetSwingRight[2], out set.NetSwingLeft[2])
+                && LoadPose(ctx, "catch_net_look_inside", out set.NetLookRight, out set.NetLookLeft)
+                && set.NetStandRight.HasNet && set.NetSwingRight[1].HasNet && set.NetSwingRight[2].HasNet && set.NetLookRight.HasNet;
+            if (set.HasNet)
+            {
+                int n3;
+                if (!LoadWalk(ctx, "catch_net_walk_right_", "catch_net_walk_left_", false, out set.NetWalkRight, out set.NetWalkLeft, out n3)
+                    && !LoadWalk(ctx, kind + "_catch_net_walk_right_", kind + "_catch_net_walk_left_", false, out set.NetWalkRight, out set.NetWalkLeft, out n3))
+                {
+                    set.NetWalkRight = set.NetWalkLeft = null;
+                }
+            }
+            set.HasSit = LoadPose(ctx, "sit", out set.SitRight, out set.SitLeft);
+            if (!set.HasSit) { set.SitRight = set.ShelterFrontRight; set.SitLeft = set.ShelterFrontLeft; }
             return set;
         }
     }
@@ -439,6 +725,63 @@ namespace BoWeather.Particles
         public const int StateHeld = 8;       // lifted by the mouse
         public const int StateFalling = 9;    // dropped in the air
         public const int StatePairStand = 10; // walking together: stopped for a moment side by side
+        public const int StateShelterSide = 11;  // at a bus stop: umbrella closed, standing side-on (arriving / leaving)
+        public const int StateShelterFront = 12; // at a bus stop: standing, facing the viewer
+        public const int StateSit = 13;          // at a bus stop: sitting on the bench
+
+        // Firefly nights: catching fireflies with a butterfly net
+        public const int StateNetApproach = 14;  // walking up to a firefly (net not out yet)
+        public const int StateNetAim = 15;       // net out, looking up at the firefly
+        public const int StateNetSwing = 16;     // swinging (NetPhase 0..2)
+        public const int StateNetLook = 17;      // looking into the net
+        public const int StateNetCarry = 18;     // carrying the catch to a standing jar
+        public const int StateNetEmpty = 19;     // net over the jar, fireflies go in one by one
+        public const int StateNetRelease = 20;   // net held up: letting the fireflies go (or missed)
+
+        public bool InNetAction { get { return State >= StateNetApproach && State <= StateNetRelease; } }
+
+        // Firefly nights: stopping at a standing jar to watch the fireflies inside
+        public const int StateJarWatch = 21;
+        public FireflyJar WatchJar;              // the jar being watched (or walked to)
+        public FireflyJar LastJar;               // already reacted to this jar
+        public bool JarHeading;                  // still walking to the spot beside the jar
+        public float JarSpotX;
+        public int JarGreetTimer;
+
+        // Moving a jar / opening it
+        public const int StateJarPickup = 22;    // crouching, picking the jar up
+        public const int StateJarCarry = 23;     // JarPhase 0: standing with it (happy), 1: walking with it
+        public const int StateJarPutDown = 24;   // crouching, the jar back on the ground
+        public const int StateJarOpen = 25;      // JarPhase 0: lid open, fireflies fly out; 1: looking up after them
+        public FireflyJar CarryJar;              // in their hands
+        public int JarPhase;
+        public float JarTargetX;                 // where the carried jar goes
+        public int JarActCooldown;               // frames before moving / opening a jar again
+        public int JarReleaseLeft;               // fireflies still to let out
+
+        public bool InJarAction { get { return State >= StateJarPickup && State <= StateJarOpen; } }
+
+        public readonly List<JarFly> NetFlies = new List<JarFly>();
+        public int NetCooldown;
+        public int NetPhase;
+        public int NetCaughtThisSwing;
+        public bool NetDodge;                    // the firefly will dodge this swing
+        public Particle NetTarget;
+        public FireflyJar NetJar;
+
+        // Bus stop
+        public BusStop Shelter;
+        public int Seat = -1;                    // bench seat index while sitting
+        public bool ShelterLeaving;              // second ShelterSide phase: about to walk on
+        public BusStop LastStop;                 // already decided about this stop
+        public bool ShelterHeading;              // walking to a spot / seat at the stop
+        public float ShelterTargetX;
+        public bool ShelterSit;                  // planned to sit (seat reserved)
+
+        public bool InShelter
+        {
+            get { return State == StateShelterSide || State == StateShelterFront || State == StateSit; }
+        }
 
         public string Kind;
         public CharacterSpriteSet Sprites;
@@ -473,13 +816,93 @@ namespace BoWeather.Particles
         /// <summary>Walking next to a partner who holds the umbrella (only if no-umbrella frames exist).</summary>
         public bool SharingUnderPartner
         {
-            get { return Partner != null && !IsLeader && Sprites.WalkNoUmbrellaRight != null; }
+            get { return !NightMode && Partner != null && !IsLeader && Sprites.WalkNoUmbrellaRight != null; }
+        }
+
+        /// <summary>Firefly night: no rain, so no umbrella (uses the no-umbrella poses).</summary>
+        public bool NightMode;
+
+        private CharacterFrame NightFrame
+        {
+            get
+            {
+                bool right = Facing > 0;
+                CharacterSpriteSet s = Sprites;
+                CharacterFrame side = right ? s.StandNoUmbrellaRight : s.StandNoUmbrellaLeft;
+                CharacterFrame front = right ? s.StandFrontRight : s.StandFrontLeft;
+                if (side == null) side = front;
+                if (front == null) front = side;
+                switch (State)
+                {
+                    case StateWalk:
+                        if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                        return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                    case StateIdle:
+                    case StateMeet:
+                    case StatePairStand:
+                        return side ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateJarWatch:
+                        if (JarHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (s.HasJarLook) return right ? s.JarLookRight : s.JarLookLeft;
+                        return side ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateJarPickup:
+                    case StateJarPutDown:
+                        if (s.HasJarLook) return right ? s.JarLookRight : s.JarLookLeft;
+                        return side ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateJarCarry:
+                        if (!s.HasJarCarry) return side ?? (right ? s.IdleRight : s.IdleLeft);
+                        if (JarPhase == 0) return right ? s.JarCarryStandRight : s.JarCarryStandLeft;
+                        return right ? s.JarCarryWalkRight[Frame] : s.JarCarryWalkLeft[Frame];
+                    case StateJarOpen:
+                        if (JarPhase == 0 && s.HasJarOpen) return right ? s.JarOpenRight : s.JarOpenLeft;
+                        if (JarPhase == 1 && s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                        return side ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateLookUp:
+                        if (s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                        return front ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateNetApproach:
+                        if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                        return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                    case StateNetCarry:
+                        if (s.NetWalkRight != null) return right ? s.NetWalkRight[Frame] : s.NetWalkLeft[Frame];
+                        if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                        return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                    case StateNetAim:
+                    case StateNetRelease:
+                        if (s.HasNet) return right ? s.NetStandRight : s.NetStandLeft;
+                        return side ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateNetSwing:
+                        if (s.HasNet) { int k = Math.Max(0, Math.Min(2, NetPhase)); return right ? s.NetSwingRight[k] : s.NetSwingLeft[k]; }
+                        return side ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateNetEmpty:
+                        if (s.HasNet) return right ? s.NetSwingRight[2] : s.NetSwingLeft[2];
+                        return side ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateNetLook:
+                        if (s.HasNet) return right ? s.NetLookRight : s.NetLookLeft;
+                        return side ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateWave:
+                        if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                        return front ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateHeld:
+                    case StateFalling:
+                        if (s.HasHeldNoUmbrella) return right ? s.HeldNoUmbrellaRight : s.HeldNoUmbrellaLeft;
+                        return front ?? (right ? s.IdleRight : s.IdleLeft);
+                    default:
+                        // looking back / up, waving, held: standing facing the viewer, watching the fireflies
+                        return front ?? (right ? s.IdleRight : s.IdleLeft);
+                }
+            }
         }
 
         public CharacterFrame CurrentFrame
         {
             get
             {
+                if (NightMode) return NightFrame;
                 bool right = Facing > 0;
                 switch (State)
                 {
@@ -490,6 +913,9 @@ namespace BoWeather.Particles
                     case StateWave: return right ? Sprites.WaveRight : Sprites.WaveLeft;
                     case StateRainbow: return right ? Sprites.RainbowRight : Sprites.RainbowLeft;
                     case StateMeet: return right ? Sprites.StandRight : Sprites.StandLeft;
+                    case StateShelterSide: return right ? Sprites.ShelterSideRight : Sprites.ShelterSideLeft;
+                    case StateShelterFront: return right ? Sprites.ShelterFrontRight : Sprites.ShelterFrontLeft;
+                    case StateSit: return right ? Sprites.SitRight : Sprites.SitLeft;
                     case StatePairStand:
                         if (SharingUnderPartner && Sprites.StandNoUmbrellaRight != null)
                             return right ? Sprites.StandNoUmbrellaRight : Sprites.StandNoUmbrellaLeft;

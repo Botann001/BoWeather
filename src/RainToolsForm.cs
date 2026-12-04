@@ -48,6 +48,9 @@ namespace BoWeather
         private readonly Func<string, bool> _addCharacter;
         private readonly Rectangle[] _tileRects = new Rectangle[4];
         private Rectangle _placeRect;
+        private Rectangle _stopRect;                                  // + bus stop
+        private readonly Func<int> _stopCount;
+        private readonly Func<bool> _addStop;
         private readonly Rectangle[] _charRects = new Rectangle[2];   // + girl, + boy
         private static readonly string[] CharKinds = { "girl", "boy" };
         private static readonly string[] CharNamesId = { "Siswi", "Siswa" };
@@ -67,7 +70,7 @@ namespace BoWeather
         private readonly Font _howFont = new Font("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
 
         public RainToolsForm(bool isDarkMode, bool isIndonesian, Func<int> bucketCount, Func<bool> placeBucket,
-            Func<int> characterCount, Func<string, bool> addCharacter)
+            Func<int> characterCount, Func<string, bool> addCharacter, Func<int> stopCount, Func<bool> addStop)
         {
             _dark = isDarkMode;
             _isId = isIndonesian;
@@ -75,6 +78,8 @@ namespace BoWeather
             _placeBucket = placeBucket;
             _characterCount = characterCount;
             _addCharacter = addCharacter;
+            _stopCount = stopCount;
+            _addStop = addStop;
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -104,7 +109,9 @@ namespace BoWeather
                 int col = i % 2, row = i / 2;
                 _tileRects[i] = new Rectangle(PAD + col * (tileW + 10), top + row * (tileH + 10), tileW, tileH);
             }
-            _placeRect = new Rectangle(PAD, _tileRects[3].Bottom + 10, w - PAD * 2, 62);
+            int placeW = (w - PAD * 2 - 10) / 2;
+            _placeRect = new Rectangle(PAD, _tileRects[3].Bottom + 10, placeW, 62);
+            _stopRect = new Rectangle(PAD + placeW + 10, _tileRects[3].Bottom + 10, placeW, 62);
 
             // Start loading the character images if that hasn't happened yet, and repaint once they are in
             CharacterSprites.PreloadAsync();
@@ -126,6 +133,8 @@ namespace BoWeather
         private int BucketCount { get { return _bucketCount != null ? _bucketCount() : 0; } }
         private bool CanPlace { get { return BucketCount < RainManager.MaxPlacedBuckets; } }
         private int CharacterCount { get { return _characterCount != null ? _characterCount() : 0; } }
+        private int StopCount { get { return _stopCount != null ? _stopCount() : 0; } }
+        private bool CanAddStop { get { return StopCount < RainManager.MaxBusStops && BusStopSprite.Get() != null; } }
         private bool CanAddCharacter(int i) { return CharacterCount < RainManager.MaxCharacters && CharacterSprites.IsAvailable(CharKinds[i]); }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -208,18 +217,38 @@ namespace BoWeather
             // Place a standing bucket
             bool canPlace = CanPlace;
             DrawTile(g, _placeRect, false, _hover == 4 && canPlace, canPlace, accent);
-            RainToolArt.DrawIcon(g, RainTool.Bucket, new RectangleF(_placeRect.X + 14, _placeRect.Y + 10, 40, 42), textMain);
+            RainToolArt.DrawIcon(g, RainTool.Bucket, new RectangleF(_placeRect.X + 10, _placeRect.Y + 12, 36, 38), textMain);
             using (SolidBrush nb = new SolidBrush(canPlace ? textMain : textMuted))
             {
-                g.DrawString((_isId ? "+ Taruh Ember" : "+ Place a bucket") + "  (" + BucketCount + "/" + RainManager.MaxPlacedBuckets + ")",
-                    _nameFont, nb, _placeRect.X + 66, _placeRect.Y + 12);
+                g.DrawString(_isId ? "+ Ember" : "+ Bucket", _nameFont, nb, _placeRect.X + 54, _placeRect.Y + 12);
             }
             using (SolidBrush db = new SolidBrush(textSub))
             {
                 string desc = canPlace
-                    ? (_isId ? "Berdiri di taskbar dan terisi hujan sendiri." : "Stands on the taskbar and fills with rain.")
-                    : (_isId ? "Sudah 5 ember. Klik kanan ember yang kosong untuk membuangnya." : "5 buckets out. Right-click an empty one to remove it.");
-                g.DrawString(desc, _descFont, db, _placeRect.X + 66, _placeRect.Y + 34);
+                    ? (_isId ? "Terisi hujan sendiri" : "Fills with rain") + " (" + BucketCount + "/" + RainManager.MaxPlacedBuckets + ")"
+                    : (_isId ? "Penuh (5/5)" : "Full (5/5)");
+                g.DrawString(desc, _howFont, db, _placeRect.X + 54, _placeRect.Y + 34);
+            }
+
+            // Place a bus stop
+            bool canStop = CanAddStop;
+            DrawTile(g, _stopRect, false, _hover == 7 && canStop, canStop, accent);
+            BusStopSprite bsp = BusStopSprite.Get();
+            if (bsp != null)
+            {
+                float s = Math.Min(44f / bsp.Image.Width, 38f / bsp.Image.Height);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(bsp.Image, _stopRect.X + 6 + (44 - bsp.Image.Width * s) / 2f, _stopRect.Y + 12 + (38 - bsp.Image.Height * s) / 2f, bsp.Image.Width * s, bsp.Image.Height * s);
+            }
+            using (SolidBrush nb = new SolidBrush(canStop ? textMain : textMuted))
+            {
+                g.DrawString(_isId ? "+ Halte Bus" : "+ Bus Stop", _nameFont, nb, _stopRect.X + 54, _stopRect.Y + 12);
+            }
+            using (SolidBrush db = new SolidBrush(textSub))
+            {
+                string desc = bsp == null ? (_isId ? "Gambar tidak ditemukan" : "Image not found")
+                    : (_isId ? "Tempat berteduh" : "A place to shelter") + " (" + StopCount + "/" + RainManager.MaxBusStops + ")";
+                g.DrawString(desc, _howFont, db, _stopRect.X + 54, _stopRect.Y + 34);
             }
 
             // Add a character
@@ -263,7 +292,7 @@ namespace BoWeather
             {
                 StringFormat fc = new StringFormat();
                 fc.Alignment = StringAlignment.Center;
-                g.DrawString(_isId ? "Klik kanan ember: tumpahkan / buang  ·  Klik kanan karakter: pulang" : "Right-click a bucket: pour out / remove  ·  Right-click a character: go home",
+                g.DrawString(_isId ? "Klik kanan: ember = tumpahkan/buang · karakter = pulang · halte = buang" : "Right-click: bucket = pour/remove · character = home · stop = remove",
                     _howFont, fb, new RectangleF(PAD, h - 30, w - PAD * 2, 18), fc);
             }
         }
@@ -318,6 +347,15 @@ namespace BoWeather
                 }
                 return;
             }
+            if (_stopRect.Contains(e.Location))
+            {
+                if (CanAddStop && _addStop != null && _addStop())
+                {
+                    DialogResult = DialogResult.OK;
+                    Close();
+                }
+                return;
+            }
             for (int i = 0; i < 2; i++)
             {
                 if (!_charRects[i].Contains(e.Location)) continue;
@@ -349,6 +387,7 @@ namespace BoWeather
             for (int i = 0; i < 4; i++) if (_tileRects[i].Contains(e.Location)) { hv = i; break; }
             if (hv < 0 && _placeRect.Contains(e.Location)) hv = 4;
             for (int i = 0; i < 2 && hv < 0; i++) if (_charRects[i].Contains(e.Location)) hv = 5 + i;
+            if (hv < 0 && _stopRect.Contains(e.Location)) hv = 7;
             bool hc = _closeRect.Contains(e.Location);
             if (hv != _hover || hc != _hoverClose)
             {
@@ -356,7 +395,7 @@ namespace BoWeather
                 _hoverClose = hc;
                 Invalidate();
             }
-            bool clickable = (hv >= 0 && hv < 4) || (hv == 4 && CanPlace) || (hv >= 5 && CanAddCharacter(hv - 5)) || hc;
+            bool clickable = (hv >= 0 && hv < 4) || (hv == 4 && CanPlace) || (hv >= 5 && hv <= 6 && CanAddCharacter(hv - 5)) || (hv == 7 && CanAddStop) || hc;
             Cursor want = clickable ? Cursors.Hand : Cursors.Default;
             if (Cursor != want) Cursor = want;
         }

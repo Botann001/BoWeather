@@ -279,9 +279,12 @@ namespace BoWeather
 
         public bool IsPrimary { get { return _isPrimary; } }
         public IList<OverlayForm> SecondaryOverlays { get { return _secondaryOverlays.AsReadOnly(); } }
-        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting || _isLeafInteracting || _isRainInteracting; } }
+        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting || _isLeafInteracting || _isRainInteracting || _isFireflyInteracting; } }
         private bool _isRainInteracting = false;
         private bool _rainConsumedDown = false;
+        private bool _isFireflyInteracting = false;
+        private bool _fireflyConsumedDown = false;
+        private bool _nightCharDrag = false;      // dragging / clicking a character on a firefly night
 
         /// <summary>Runs an action while this overlay's interaction lock is held (UI panels changing scene state).</summary>
         public void RunLocked(Action action)
@@ -841,6 +844,15 @@ namespace BoWeather
                 {
                     _particleSystem.Rain.CancelTool();
                 }
+                if (!_isFireflyInteracting && _particleSystem.FireflyJars.IsToolActive)
+                {
+                    _particleSystem.FireflyJars.CancelTool();
+                }
+                if (!_isFireflyInteracting && _particleSystem.NightCharacters.IsToolActive)
+                {
+                    _particleSystem.NightCharacters.CancelTool();
+                    _nightCharDrag = false;
+                }
 
                 _particleSystem.Update(_windowManager, mouseX, mouseY, isMouseDown);
 
@@ -959,7 +971,7 @@ namespace BoWeather
             {
                 if (nCode >= 0 && !_isPaused && _particleSystem != null &&
                     (_particleSystem.CurrentEffect == EffectType.Snow || _particleSystem.CurrentEffect == EffectType.AutumnLeaves ||
-                     _particleSystem.CurrentEffect == EffectType.Rain))
+                     _particleSystem.CurrentEffect == EffectType.Rain || _particleSystem.CurrentEffect == EffectType.Fireflies))
                 {
                     int msg = wParam.ToInt32();
 
@@ -996,7 +1008,7 @@ namespace BoWeather
 
                     // Each monitor has its own overlay and SnowballManager. When a dragged snowball/snowman
                     // is carried onto another monitor, hand it over so that monitor draws and owns it.
-                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting || target._isRainInteracting))
+                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting || target._isRainInteracting || target._isFireflyInteracting))
                     {
                         OverlayForm dest = FindOverlayAt(hook.pt.x, hook.pt.y);
                         if (dest != null && dest != target && !dest.IsDisposed && TryTransferDrag(target, dest, hook.pt))
@@ -1026,6 +1038,7 @@ namespace BoWeather
                             target._isRightClickInteracting = false;
                             target._isLeafInteracting = false;
                             target._isRainInteracting = false;
+                            target._isFireflyInteracting = false;
                             _activeHookOverlay = null;
                             _hookHasActiveDrag = false;
                         }
@@ -1098,6 +1111,31 @@ namespace BoWeather
                     src._isHookInteracting = false;
                     dst._particleSystem.Snowballs.AdoptDraggedBall(ball, dstX, dstY);
                     dst._isHookInteracting = true;
+                    return true;
+                }
+
+                RainManager srcNight = src._particleSystem.NightCharacters;
+                RainManager dstNight = dst._particleSystem.NightCharacters;
+                if (src._isFireflyInteracting && src._nightCharDrag && srcNight.HasTransferableDrag && srcNight.TransferDragTo(dstNight, dstX, dstY))
+                {
+                    src._isFireflyInteracting = false;
+                    src._nightCharDrag = false;
+                    src._fireflyConsumedDown = false;
+                    dst._isFireflyInteracting = true;
+                    dst._nightCharDrag = true;
+                    dst._fireflyConsumedDown = true;
+                    return true;
+                }
+
+                FireflyJarManager srcJars = src._particleSystem.FireflyJars;
+                FireflyJarManager dstJars = dst._particleSystem.FireflyJars;
+                if (src._isFireflyInteracting && srcJars != null && dstJars != null && srcJars.HasTransferableDrag &&
+                    srcJars.TransferDragTo(dstJars, dstX, dstY))
+                {
+                    src._isFireflyInteracting = false;
+                    src._fireflyConsumedDown = false;
+                    dst._isFireflyInteracting = true;
+                    dst._fireflyConsumedDown = true;
                     return true;
                 }
 
@@ -1309,12 +1347,123 @@ namespace BoWeather
             {
                 RainTools.Current = RainTool.Hand;
             }
+            if (_particleSystem.CurrentEffect != EffectType.Fireflies && FireflyTools.Current != FireflyTool.Hand)
+            {
+                FireflyTools.Current = FireflyTool.Hand;
+            }
         }
 
         /// <summary>
         /// Rain mode. Hand: drag a standing bucket. Bucket: hold to pour. Mop: hold and drag over puddles.
         /// Right-click a standing bucket: pour it out, or remove it when empty.
         /// </summary>
+        /// <summary>
+        /// Firefly season. Hand: drag a standing jar, click a firefly to make it flash and flee.
+        /// Jar / Net: hold and sweep to catch, right-click to put the jar down / let the netted ones go;
+        /// with the net, click a standing jar to empty the net into it. Right-click a standing jar: open / remove.
+        /// </summary>
+        private bool ProcessFireflyHookEvent(int msg, MSLLHOOKSTRUCT hook, int mouseX, int mouseY)
+        {
+            FireflyJarManager jars = _particleSystem.FireflyJars;
+            if (jars == null) return false;
+
+            if (msg == WM_LBUTTONDOWN)
+            {
+                FireflyTool tool = FireflyTools.Current;
+                IntPtr wnd = WindowFromPoint(hook.pt);
+                FireflyJar jarHit = jars.HitJar(mouseX, mouseY);
+
+                if (tool == FireflyTool.Hand)
+                {
+                    // A character: click to wave, drag to move
+                    RainManager night = _particleSystem.NightCharacters;
+                    if (jarHit == null && night.HitCharacter(mouseX, mouseY) != null && night.BeginTool(RainTool.Hand, mouseX, mouseY, _windowManager))
+                    {
+                        _nightCharDrag = true;
+                        _isFireflyInteracting = true;
+                        _fireflyConsumedDown = true;
+                        return true;
+                    }
+                    if (jarHit == null)
+                    {
+                        // Only the desktop: never steal clicks from apps
+                        if (IsDesktopOrTaskbarWindow(wnd) && _particleSystem.StartleFireflyAt(mouseX, mouseY))
+                        {
+                            _isRightClickInteracting = false;
+                            _fireflyConsumedDown = true;
+                            _isFireflyInteracting = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                else if (jarHit == null && !IsDesktopOrTaskbarWindow(wnd))
+                {
+                    return false;   // catching starts on the desktop; you can sweep anywhere afterwards
+                }
+
+                if (jars.BeginTool(tool, mouseX, mouseY, _windowManager))
+                {
+                    _isFireflyInteracting = true;
+                    _fireflyConsumedDown = true;
+                    return true;
+                }
+                return false;
+            }
+            else if (msg == WM_MOUSEMOVE)
+            {
+                if (_isFireflyInteracting)
+                {
+                    if (_nightCharDrag) _particleSystem.NightCharacters.MoveTool(mouseX, mouseY, _windowManager);
+                    else jars.MoveTool(mouseX, mouseY, _windowManager);
+                }
+            }
+            else if (msg == WM_LBUTTONUP)
+            {
+                if (_isFireflyInteracting)
+                {
+                    _isFireflyInteracting = false;
+                    if (_nightCharDrag) { _particleSystem.NightCharacters.EndTool(mouseX, mouseY, _windowManager); _nightCharDrag = false; }
+                    else jars.EndTool(mouseX, mouseY, _windowManager);
+                    bool consume = _fireflyConsumedDown;
+                    _fireflyConsumedDown = false;
+                    return consume;
+                }
+            }
+            else if (msg == WM_RBUTTONDOWN)
+            {
+                FireflyJar j = jars.HitJar(mouseX, mouseY);
+                if (j != null)
+                {
+                    _isRightClickInteracting = true;
+                    jars.OpenOrRemoveJar(j);
+                    return true;
+                }
+                RainCharacter nc = _particleSystem.NightCharacters.HitCharacter(mouseX, mouseY);
+                if (nc != null)
+                {
+                    _isRightClickInteracting = true;
+                    _particleSystem.NightCharacters.SendHome(nc);
+                    return true;
+                }
+                FireflyTool tool = FireflyTools.Current;
+                if (tool != FireflyTool.Hand && IsDesktopOrTaskbarWindow(WindowFromPoint(hook.pt)) && jars.RightClickTool(tool, mouseX, mouseY))
+                {
+                    _isRightClickInteracting = true;
+                    return true;
+                }
+            }
+            else if (msg == WM_RBUTTONUP)
+            {
+                if (_isRightClickInteracting)
+                {
+                    _isRightClickInteracting = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private bool ProcessRainHookEvent(int msg, MSLLHOOKSTRUCT hook, int mouseX, int mouseY)
         {
             RainManager rain = _particleSystem.Rain;
@@ -1327,7 +1476,8 @@ namespace BoWeather
                 PlacedBucket bucketHit = rain.HitBucket(mouseX, mouseY);
 
                 RainCharacter charHit = (tool == RainTool.Hand && bucketHit == null) ? rain.HitCharacter(mouseX, mouseY) : null;
-                if (tool == RainTool.Hand && bucketHit == null && charHit == null) return false;
+                BusStop stopHit = (tool == RainTool.Hand && bucketHit == null && charHit == null) ? rain.HitBusStop(mouseX, mouseY) : null;
+                if (tool == RainTool.Hand && bucketHit == null && charHit == null && stopHit == null) return false;
                 if (tool == RainTool.Umbrella) return false;
                 // Pouring and mopping start on the desktop / taskbar; a standing bucket can be grabbed anywhere
                 if (tool != RainTool.Hand && !IsDesktopOrTaskbarWindow(wnd)) return false;
@@ -1335,7 +1485,7 @@ namespace BoWeather
                 if (rain.BeginTool(tool, mouseX, mouseY, _windowManager))
                 {
                     _isRainInteracting = true;
-                    _rainConsumedDown = IsDesktopWindow(wnd) || bucketHit != null || charHit != null;
+                    _rainConsumedDown = IsDesktopWindow(wnd) || bucketHit != null || charHit != null || stopHit != null;
                     return _rainConsumedDown;
                 }
                 return false;
@@ -1371,6 +1521,13 @@ namespace BoWeather
                     rain.SendHome(ch);
                     return true;
                 }
+                BusStop st = rain.HitBusStop(mouseX, mouseY);
+                if (st != null)
+                {
+                    _isRightClickInteracting = true;
+                    rain.RemoveBusStop(st);
+                    return true;
+                }
             }
             else if (msg == WM_RBUTTONUP)
             {
@@ -1398,6 +1555,10 @@ namespace BoWeather
             if (_particleSystem.CurrentEffect == EffectType.Rain)
             {
                 return ProcessRainHookEvent(msg, hook, mouseX, mouseY);
+            }
+            if (_particleSystem.CurrentEffect == EffectType.Fireflies)
+            {
+                return ProcessFireflyHookEvent(msg, hook, mouseX, mouseY);
             }
 
             if (msg == WM_LBUTTONDOWN)

@@ -41,6 +41,136 @@ namespace BoWeather.Particles
 
         // Autumn: leaves settling on the ground, leaf piles, rake / shovel / blower
         private readonly LeafManager _leafManager = new LeafManager();
+        private readonly FireflyRenderer _fireflies = new FireflyRenderer();
+        private readonly FireflyJarManager _jarManager = new FireflyJarManager();
+        public FireflyJarManager FireflyJars { get { return _jarManager; } }
+        private int _fireflyRespawnTimer = 0;
+
+        // The schoolgirl / schoolboy on firefly nights (no umbrella)
+        private readonly RainManager _nightCharacters = new RainManager();
+        public RainManager NightCharacters { get { return _nightCharacters; } }
+        private int _nightWatchTimer = 0;
+
+        /// <summary>A character standing still watching: the fireflies near them answer with a flash.</summary>
+        private void FirefliesAnswerWatchers()
+        {
+            if (++_nightWatchTimer < 50) return;
+            _nightWatchTimer = 0;
+            int groundY = (_taskbarTop > 100 && _taskbarTop < _screenHeight) ? _taskbarTop : _screenHeight;
+            foreach (RainCharacter c in _nightCharacters.Characters)
+            {
+                if (c.Leaving || c.State == RainCharacter.StateWalk || c.State == RainCharacter.StateHeld || c.State == RainCharacter.StateFalling) continue;
+                float hx = c.X, hy = c.Y - 120f;
+                int n = 0;
+                for (int i = 0; i < _particles.Count && n < 3; i++)
+                {
+                    Particle p = _particles[i];
+                    if (p.Effect != EffectType.Fireflies || p.IsFadingOut || p.Glow > 0.2f) continue;
+                    float d = (p.X - hx) * (p.X - hx) + (p.Y - hy) * (p.Y - hy);
+                    if (d > 240f * 240f) continue;
+                    FireflyRenderer.Answer(p, 5 + _rand.Next(0, 40));
+                    n++;
+                }
+            }
+        }
+
+        /// <summary>Takes up to max free fireflies near (x, y) out of the sky (they go into a jar or net).</summary>
+        private List<Particle> CatchFireflies(float x, float y, float radius, int max)
+        {
+            List<Particle> got = new List<Particle>();
+            float r2 = radius * radius;
+            for (int i = _particles.Count - 1; i >= 0 && got.Count < max; i--)
+            {
+                Particle p = _particles[i];
+                if (p.Effect != EffectType.Fireflies || p.IsFadingOut || p.Alpha < 0.5f) continue;
+                float dx = p.X - x, dy = p.Y - y;
+                if (dx * dx + dy * dy > r2) continue;
+                _particles.RemoveAt(i);
+                got.Add(p);
+            }
+            return got;
+        }
+
+        /// <summary>The free firefly nearest (x, y) within rx / ry, or null (a character looking for one to net).</summary>
+        private Particle FindFreeFirefly(float x, float y, float rx, float ry)
+        {
+            Particle best = null;
+            float bd = float.MaxValue;
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                Particle p = _particles[i];
+                if (p.Effect != EffectType.Fireflies || p.IsFadingOut || p.Alpha < 0.5f) continue;
+                float dx = p.X - x, dy = p.Y - y;
+                if (Math.Abs(dx) > rx || Math.Abs(dy) > ry) continue;
+                float d = dx * dx + dy * dy;
+                if (d < bd) { bd = d; best = p; }
+            }
+            return best;
+        }
+
+        /// <summary>A firefly let out of a jar or net flies off from (x, y).</summary>
+        private void ReleaseFirefly(float x, float y, int palette, float size, float vx, float vy, bool fading)
+        {
+            Particle p = CreateParticle(true, EffectType.Fireflies);
+            p.X = x; p.Y = y; p.PrevY = y;
+            p.Variant = palette;
+            p.Depth = 2;
+            p.Size = Math.Max(2.1f, size + 0.4f);
+            p.Heading = (float)Math.Atan2(vy, vx);
+            p.Boost = 2.5f;
+            p.SyncGroup = false;
+            p.FlashTimer = 10;
+            for (int k = 0; k < p.TrailX.Length; k++) { p.TrailX[k] = x; p.TrailY[k] = y; }
+            p.Alpha = 1f;
+            p.TargetAlpha = 1f;
+            p.IsFadingOut = fading;
+            _particles.Add(p);
+        }
+
+        /// <summary>A firefly let out of a jar by a character: flies up and circles around them for a while, then wanders off.</summary>
+        private void ReleaseSwirling(float x, float y, int palette, float size, float turn, int frames)
+        {
+            ReleaseFirefly(x, y, palette, size, 0f, -1f, false);
+            Particle p = _particles[_particles.Count - 1];
+            p.Heading = -(float)Math.PI / 2f;
+            p.Turn = turn;
+            p.SwirlFrames = frames;
+            p.Boost = Math.Max(0f, 1.6f / Math.Max(0.2f, p.Speed) - 1f);   // about 1.6 px per frame while circling
+        }
+
+        /// <summary>Left click on a free firefly: it flashes and darts off, the ones nearby answer. True if one was hit.</summary>
+        public bool StartleFireflyAt(float x, float y)
+        {
+            Particle hit = null;
+            float best = 22f * 22f;
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                Particle p = _particles[i];
+                if (p.Effect != EffectType.Fireflies || p.IsFadingOut) continue;
+                float d = (p.X - x) * (p.X - x) + (p.Y - y) * (p.Y - y);
+                if (d < best) { best = d; hit = p; }
+            }
+            if (hit == null) return false;
+            FireflyRenderer.Startle(hit, x, y);
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                Particle p = _particles[i];
+                if (p == hit || p.Effect != EffectType.Fireflies || p.IsFadingOut) continue;
+                float d = (float)Math.Sqrt((p.X - hit.X) * (p.X - hit.X) + (p.Y - hit.Y) * (p.Y - hit.Y));
+                if (d < 200f) FireflyRenderer.Answer(p, 10 + (int)(d * 0.18f) + _rand.Next(0, 12));
+            }
+            return true;
+        }
+
+        /// <summary>Fireflies look best a little sparser than falling weather.</summary>
+        private int ParticleCountFor(EffectType effect)
+        {
+            float scale = (_screenWidth * _screenHeight) / (1920f * 1080f);
+            if (scale < 1.0f) scale = 1.0f;
+            int count = (int)((int)_density * scale);
+            if (effect == EffectType.Fireflies) count = Math.Max(14, (int)(count * 0.55f));
+            return count;
+        }
         public LeafManager Leaves { get { return _leafManager; } }
 
         // Rain: puddles, bucket / umbrella / mop, standing buckets, rainbow afterwards
@@ -109,6 +239,14 @@ namespace BoWeather.Particles
 
             // Puddles dry up and a rainbow shows for a few seconds when the rain stops
             if (oldEffect == EffectType.Rain) _rainManager.StartFadingAll();
+            // Jars and the net open and the fireflies fly away when the season changes
+            if (oldEffect == EffectType.Fireflies) { _jarManager.StartFadingAll(); _nightCharacters.StartFadingAll(); }
+            if (newEffect == EffectType.Fireflies)
+            {
+                _jarManager.StopFadingAll();
+                _nightCharacters.StopFadingAll();
+                CharacterSprites.PreloadAsync();
+            }
             if (newEffect == EffectType.Rain)
             {
                 _rainManager.StopFadingAll();
@@ -118,7 +256,7 @@ namespace BoWeather.Particles
             // 3. Spawn incoming weather particles scattered across screen with smooth fade-in
             float scale = (_screenWidth * _screenHeight) / (1920f * 1080f);
             if (scale < 1.0f) scale = 1.0f;
-            int count = (int)((int)_density * scale);
+            int count = ParticleCountFor(newEffect);
 
             for (int i = 0; i < count; i++)
             {
@@ -172,6 +310,12 @@ namespace BoWeather.Particles
             // Every monitor gets a ChristmasManager so decorations can live on any screen.
             // Only the primary loads the settings file; it hands secondary monitors their items.
             _christmasManager = new ChristmasManager(enableChristmas);
+            _jarManager.CatchFromSky = CatchFireflies;
+            _jarManager.ReleaseToSky = ReleaseFirefly;
+            _nightCharacters.NightMode = true;
+            _nightCharacters.Jars = _jarManager;
+            _nightCharacters.FindFirefly = FindFreeFirefly;
+            _jarManager.SwirlToSky = ReleaseSwirling;
             RebuildParticles();
         }
 
@@ -185,9 +329,7 @@ namespace BoWeather.Particles
         public void RebuildParticles()
         {
             _particles.Clear();
-            float scale = (_screenWidth * _screenHeight) / (1920f * 1080f);
-            if (scale < 1.0f) scale = 1.0f;
-            int count = (int)((int)_density * scale);
+            int count = ParticleCountFor(_currentEffect);
 
             for (int i = 0; i < count; i++)
             {
@@ -323,11 +465,7 @@ namespace BoWeather.Particles
                     break;
 
                 case EffectType.Fireflies:
-                    p.Size = (float)(6 + _rand.NextDouble() * 5);
-                    p.BaseVy = (float)((_rand.NextDouble() - 0.5) * 0.8);
-                    p.Vy = p.BaseVy;
-                    p.Vx = (float)((_rand.NextDouble() - 0.5) * 0.8);
-                    p.Color = Color.FromArgb(240, 220, 255, 110);
+                    _fireflies.Init(p, _rand, _screenWidth, _screenHeight, randomizeY);
                     break;
             }
 
@@ -552,6 +690,30 @@ namespace BoWeather.Particles
                 _rainManager.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY, _currentEffect == EffectType.Rain);
             }
             bool rainActive = _currentEffect == EffectType.Rain;
+            _fireflies.BeginFrame(_rand);
+            if (_currentEffect == EffectType.Fireflies || _jarManager.HasItems)
+            {
+                _jarManager.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY);
+            }
+            if (_currentEffect == EffectType.Fireflies || _nightCharacters.HasItems)
+            {
+                _nightCharacters.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY, false);
+                if (_currentEffect == EffectType.Fireflies) { FirefliesAnswerWatchers(); CharacterSprites.PreloadAsync(); }
+            }
+            // Fireflies caught in jars are slowly replaced by new ones drifting in from below
+            if (_currentEffect == EffectType.Fireflies && ++_fireflyRespawnTimer >= 120)
+            {
+                _fireflyRespawnTimer = 0;
+                int free = 0;
+                for (int i = 0; i < _particles.Count; i++) if (_particles[i].Effect == EffectType.Fireflies && !_particles[i].IsFadingOut) free++;
+                if (free < ParticleCountFor(EffectType.Fireflies) * 0.7f)
+                {
+                    Particle np = CreateParticle(false, EffectType.Fireflies);
+                    np.Alpha = 0f;
+                    np.TargetAlpha = 1f;
+                    _particles.Add(np);
+                }
+            }
 
             float blowX, blowY;
             int blowFacing;
@@ -648,15 +810,8 @@ namespace BoWeather.Particles
 
                 if (p.Effect == EffectType.Fireflies)
                 {
-                    p.Vx = (float)Math.Cos(p.FlutterPhase * 0.7f) * 1.2f;
-                    p.Vy = (float)Math.Sin(p.FlutterPhase * 0.5f) * 1.0f;
-                    p.X += p.Vx;
-                    p.Y += p.Vy;
-
-                    if (p.X < -50) p.X = _screenWidth + 30;
-                    if (p.X > _screenWidth + 50) p.X = -30;
-                    if (p.Y < -50) p.Y = _screenHeight + 30;
-                    if (p.Y > _screenHeight + 50) p.Y = -30;
+                    if (p.TrailX == null) _fireflies.Init(p, _rand, _screenWidth, _screenHeight, true);
+                    _fireflies.Update(p, _rand, _screenWidth, _screenHeight, dynamicWind);
                     continue;
                 }
 
@@ -1051,11 +1206,7 @@ namespace BoWeather.Particles
                     break;
 
                 case EffectType.Fireflies:
-                    p.Size = (float)(6 + _rand.NextDouble() * 5);
-                    p.BaseVy = (float)((_rand.NextDouble() - 0.5) * 0.8);
-                    p.Vy = p.BaseVy;
-                    p.Vx = (float)((_rand.NextDouble() - 0.5) * 0.8);
-                    p.Color = Color.FromArgb(240, 220, 255, 110);
+                    _fireflies.Init(p, _rand, _screenWidth, _screenHeight, false);
                     break;
             }
         }
@@ -1117,6 +1268,16 @@ namespace BoWeather.Particles
                 _rainManager.Draw(g);
             }
 
+            // 1.7 Firefly jars standing on the taskbar / windows
+            if (_currentEffect == EffectType.Fireflies || _jarManager.HasItems)
+            {
+                _jarManager.Draw(g);
+            }
+            if (_currentEffect == EffectType.Fireflies || _nightCharacters.HasItems)
+            {
+                _nightCharacters.Draw(g);
+            }
+
             // 2. Draw All Falling Particles across the entire screen
             for (int i = 0; i < _particles.Count; i++)
             {
@@ -1143,7 +1304,7 @@ namespace BoWeather.Particles
                         DrawRaindrop(g, p);
                         break;
                     case EffectType.Fireflies:
-                        DrawFirefly(g, p);
+                        _fireflies.Draw(g, p);
                         break;
                 }
             }
@@ -1156,6 +1317,10 @@ namespace BoWeather.Particles
             else if (_currentEffect == EffectType.Rain)
             {
                 _rainManager.DrawToolOverlay(g);
+            }
+            else if (_currentEffect == EffectType.Fireflies)
+            {
+                _jarManager.DrawToolOverlay(g);
             }
         }
 
@@ -1534,19 +1699,5 @@ namespace BoWeather.Particles
             }
         }
 
-        private void DrawFirefly(Graphics g, Particle p)
-        {
-            float pulse = (float)(0.6 + 0.4 * Math.Sin(p.FlutterPhase * 2.0f));
-            float r = p.Size * pulse;
-
-            using (SolidBrush glow = new SolidBrush(Color.FromArgb((int)(50 * pulse), p.Color.R, p.Color.G, p.Color.B)))
-            {
-                g.FillEllipse(glow, p.X - r * 2.5f, p.Y - r * 2.5f, r * 5.0f, r * 5.0f);
-            }
-            using (SolidBrush coreBrush = new SolidBrush(Color.FromArgb((int)(240 * pulse), 255, 255, 210)))
-            {
-                g.FillEllipse(coreBrush, p.X - r * 0.7f, p.Y - r * 0.7f, r * 1.4f, r * 1.4f);
-            }
-        }
     }
 }

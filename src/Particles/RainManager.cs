@@ -71,6 +71,21 @@ namespace BoWeather.Particles
         private readonly List<RainCharacter> _characters = new List<RainCharacter>();
         public const int MaxCharacters = 4;
 
+        /// <summary>Used for the characters on firefly nights: no umbrella poses, no rainbow when leaving.</summary>
+        public bool NightMode;
+
+        /// <summary>Firefly nights: the jars (also catches from / releases to the sky). Set by ParticleSystem.</summary>
+        public FireflyJarManager Jars;
+        /// <summary>Firefly nights: nearest free firefly within (rx, ry) of (x, y), or null. Set by ParticleSystem.</summary>
+        public Func<float, float, float, float, Particle> FindFirefly;
+        private const int MaxNetUsers = 2;        // characters busy with a net at the same time
+        private const int NetCapacityChar = 5;
+        private const int NetPerSwing = 3;
+        private const int NetSwingTicks = 7;      // frames per swing picture
+        private readonly List<BusStop> _stops = new List<BusStop>();
+        public const int MaxBusStops = 2;
+        private BusStop _dragStop = null;
+
         private int _screenW = 0, _screenH = 1080, _floorY = 1040;
         private float _tick = 0f;
         private bool _fadingAll = false;
@@ -96,7 +111,7 @@ namespace BoWeather.Particles
         {
             get
             {
-                if (_rainbowFrame >= 0 || _drops.Count > 0 || _ripples.Count > 0 || _buckets.Count > 0 || _characters.Count > 0) return true;
+                if (_rainbowFrame >= 0 || _drops.Count > 0 || _ripples.Count > 0 || _buckets.Count > 0 || _characters.Count > 0 || _stops.Count > 0) return true;
                 for (int i = 0; i < _level.Length; i++) if (_level[i] > 0.05f) return true;
                 return false;
             }
@@ -104,7 +119,7 @@ namespace BoWeather.Particles
 
         public int PlacedBucketCount { get { return _buckets.Count; } }
         public IList<PlacedBucket> Buckets { get { return _buckets.AsReadOnly(); } }
-        public bool IsToolActive { get { return _toolDown || _dragBucket != null || _dragChar != null; } }
+        public bool IsToolActive { get { return _toolDown || _dragBucket != null || _dragChar != null || _dragStop != null; } }
         public float HeldBucketWater { get { return _heldWater; } }
         public float MopWetness { get { return _mopWet; } }
         public bool IsRainbowVisible { get { return _rainbowFrame >= 0; } }
@@ -253,6 +268,24 @@ namespace BoWeather.Particles
                 }
             }
 
+            // Bus stop roofs: rain stops on top, now and then dripping off the front edge
+            for (int i = 0; i < _stops.Count; i++)
+            {
+                BusStop st = _stops[i];
+                BusStopSprite sp = BusStopSprite.Get();
+                if (sp == null || st.Falling) continue;
+                float roofY = st.Y + sp.RoofTop;
+                if (x < st.X + sp.RoofLeft || x > st.X + sp.RoofRight || prevY > roofY || y < roofY) continue;
+                st.Hits += 1f;
+                if (st.Hits >= 6f)
+                {
+                    st.Hits = 0f;
+                    float dx2 = st.X + sp.RoofLeft + (float)_rand.NextDouble() * (sp.RoofRight - sp.RoofLeft);
+                    SpawnDrop(dx2, st.Y + sp.RoofBottom + 2f, 0f, 1.2f, 0.3f);
+                }
+                return true;
+            }
+
             // Characters' umbrellas: same dome test as the umbrella tool, using the canopy found in each pose
             for (int i = 0; i < _characters.Count; i++)
             {
@@ -321,6 +354,8 @@ namespace BoWeather.Particles
             c.Timer = 200 + _rand.Next(0, 300);
             c.Frame = _rand.Next(0, CharacterSprites.WalkFrames);
             c.MeetCooldown = 120;
+            c.NightMode = NightMode;
+            c.NetCooldown = 300 + _rand.Next(0, 420);
             _characters.Add(c);
             return true;
         }
@@ -344,6 +379,9 @@ namespace BoWeather.Particles
         {
             if (c == null) return;
             Unpair(c);
+            LeaveShelter(c);
+            ReleaseNet(c, false);
+            DropCarriedJar(c);
             c.Leaving = true;
         }
 
@@ -362,6 +400,7 @@ namespace BoWeather.Particles
                 o.Partner = null;
                 o.IsLeader = false;
                 if (o.State == RainCharacter.StatePairStand) o.State = RainCharacter.StateWalk;
+                if (o.InShelter) o.Timer = Math.Min(o.Timer, 150);
                 o.MeetCooldown = 900;
                 o.Timer = 240;
                 c.Partner = null;
@@ -405,6 +444,11 @@ namespace BoWeather.Particles
         private void StartWave(RainCharacter c)
         {
             if (c.Partner != null || c.MeetWith != null) Unpair(c);
+            LeaveShelter(c);
+            if (c.InNetAction) c.NetCooldown = 600 + _rand.Next(0, 400);
+            ReleaseNet(c, false);     // clicked while holding a full net: the fireflies fly out
+            DropCarriedJar(c);        // carrying a jar: put it down first
+            if (c.InJarAction) c.JarActCooldown = 1200;
             c.State = RainCharacter.StateWave;
             c.Timer = 100;
         }
@@ -436,6 +480,7 @@ namespace BoWeather.Particles
                         if (c.State != RainCharacter.StateRainbow && c.State != RainCharacter.StateFalling)
                         {
                             Unpair(c);
+                            LeaveShelter(c);
                             c.State = RainCharacter.StateRainbow;
                         }
                     }
@@ -451,6 +496,9 @@ namespace BoWeather.Particles
                 }
 
                 if (c.MeetCooldown > 0) c.MeetCooldown--;
+                if (c.NetCooldown > 0) c.NetCooldown--;
+                if (c.JarActCooldown > 0) c.JarActCooldown--;
+                if (c.NetFlies.Count > 0 && Jars != null) Jars.AnimateNetFlies(c.NetFlies);
                 if (c.State == RainCharacter.StateHeld) continue;
 
                 if (c.State == RainCharacter.StateFalling)
@@ -492,6 +540,7 @@ namespace BoWeather.Particles
                     {
                         // Window closed or minimised: fall down
                         Unpair(c);
+                        LeaveShelter(c);
                         c.Window = IntPtr.Zero;
                         c.State = RainCharacter.StateFalling;
                         c.PrevY = c.Y;
@@ -509,6 +558,17 @@ namespace BoWeather.Particles
                     // Together: keep pace with the one holding the umbrella and stop when they stop
                     RainCharacter lead = c.Partner;
                     c.Facing = lead.Facing;
+                    if (lead.Shelter != null && lead.InShelter)
+                    {
+                        // At the bus stop with the leader: sit on the other seat, or stand next to them
+                        c.Shelter = lead.Shelter;
+                        c.State = lead.State;
+                        float spot = (c.Seat >= 0 && c.State != RainCharacter.StateShelterFront) ? StopSeatX(lead.Shelter, c.Seat) : lead.X - lead.Facing * 46f;
+                        if (c.State == RainCharacter.StateSit && c.Seat >= 0) c.X = spot;
+                        else MoveCharacterBy(c, (spot - c.X) * 0.15f);
+                        continue;
+                    }
+                    if (c.Shelter != null && lead.Shelter == null) LeaveShelter(c);   // keep a seat reserved while heading there
                     c.State = (lead.State == RainCharacter.StatePairStand) ? RainCharacter.StatePairStand : RainCharacter.StateWalk;
                     c.Frame = (lead.Frame + 3) % CharacterSprites.WalkFrames;
                     float target;
@@ -528,6 +588,13 @@ namespace BoWeather.Particles
                 }
 
                 c.Timer--;
+                if (NightMode && UpdateNet(c, minX, maxX)) continue;
+                if (NightMode && c.InJarAction) { UpdateJarAction(c, screenW); continue; }
+                if (c.InShelter)
+                {
+                    UpdateShelterState(c);
+                    continue;
+                }
                 if (c.State == RainCharacter.StatePairStand)
                 {
                     if (c.Timer <= 0) { c.State = RainCharacter.StateWalk; c.Timer = 300 + _rand.Next(0, 300); }
@@ -535,13 +602,31 @@ namespace BoWeather.Particles
                 }
                 if (c.State == RainCharacter.StateWalk)
                 {
+                    if (c.ShelterHeading && c.Shelter != null)
+                    {
+                        float dxT = c.ShelterTargetX - c.X;
+                        if (Math.Abs(dxT) <= WalkSpeed + 0.5f)
+                        {
+                            // Arrived: stop and close the umbrella
+                            MoveCharacterBy(c, dxT);
+                            c.ShelterHeading = false;
+                            c.ShelterLeaving = false;
+                            c.State = RainCharacter.StateShelterSide;
+                            c.Timer = 45;
+                            continue;
+                        }
+                        c.Facing = dxT > 0 ? 1 : -1;
+                    }
                     MoveCharacterBy(c, c.Facing * WalkSpeed);
                     if (++c.FrameTick >= WalkFrameTicks)
                     {
                         c.FrameTick = 0;
                         c.Frame = (c.Frame + 1) % CharacterSprites.WalkFrames;
                     }
-                    if ((c.X < minX && c.Facing < 0) || (c.X > maxX && c.Facing > 0)) c.Facing = -c.Facing;
+                    if (!c.ShelterHeading && ((c.X < minX && c.Facing < 0) || (c.X > maxX && c.Facing > 0))) c.Facing = -c.Facing;
+                    if (c.ShelterHeading) continue;
+                    if (c.LastStop != null && (!_stops.Contains(c.LastStop) || Math.Abs(c.LastStop.X - c.X) > 260f)) c.LastStop = null;
+                    if (TryShelter(c)) continue;
 
                     if (c.Partner != null)
                     {
@@ -564,7 +649,9 @@ namespace BoWeather.Particles
 
                     if (c.LastBucket != null && (Math.Abs(c.LastBucket.X - c.X) > 150f || !_buckets.Contains(c.LastBucket))) c.LastBucket = null;
                     if (c.Window == IntPtr.Zero && ReactToBucket(c)) continue;
+                    if (NightMode && ReactToJar(c)) continue;
                     if (TryMeet(c)) continue;
+                    if (NightMode && TryStartNet(c, i)) continue;
 
                     if (c.Timer <= 0)
                     {
@@ -600,6 +687,10 @@ namespace BoWeather.Particles
                 {
                     // stays pointing at the rainbow until it fades
                 }
+                else if (c.State == RainCharacter.StateJarWatch)
+                {
+                    UpdateJarWatch(c);
+                }
                 else if (c.Timer <= 0)
                 {
                     bool turn = c.State == RainCharacter.StateLookDown ? c.TurnAfterLook : _rand.Next(0, 10) < 4;
@@ -608,6 +699,828 @@ namespace BoWeather.Particles
                     c.Timer = 240 + _rand.Next(0, 360);
                     c.FrameTick = 0;
                     if (turn) c.Facing = -c.Facing;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Firefly nights: catching fireflies with a butterfly net
+        // ------------------------------------------------------------------
+
+        /// <summary>Where fireflies leave the net: the rim in the picture, or above the hand.</summary>
+        private static PointF NetMouth(RainCharacter c)
+        {
+            CharacterFrame f = c.CurrentFrame;
+            if (f != null && f.HasNet) return new PointF(c.X + f.NetRimX, c.Y + f.NetRimY);
+            return new PointF(c.X + c.Facing * 30f, c.Y - 112f);
+        }
+
+        /// <summary>Lets every firefly in the character's net go.</summary>
+        private void ReleaseNet(RainCharacter c, bool fading)
+        {
+            c.NetTarget = null;
+            c.NetJar = null;
+            if (c.NetFlies.Count == 0) return;
+            if (Jars != null)
+            {
+                PointF m = NetMouth(c);
+                Jars.ReleaseFlies(c.NetFlies, m.X, m.Y - 4f, fading);
+            }
+            c.NetFlies.Clear();
+        }
+
+        /// <summary>Walking along and a firefly is low and ahead: walk up to it and get the net out.</summary>
+        private bool TryStartNet(RainCharacter c, int index)
+        {
+            if (Jars == null || FindFirefly == null || c.Sprites == null || !c.Sprites.HasNet) return false;
+            if (c.NetCooldown > 0 || c.Partner != null || c.MeetWith != null || c.Leaving || _fadingAll || Jars.IsFading) return false;
+            if (((int)_tick + index * 7) % 20 != 0) return false;
+            int users = 0;
+            foreach (RainCharacter o in _characters) if (o.InNetAction) users++;
+            if (users >= MaxNetUsers) return false;
+
+            // Within reach of a swing: up to ~170 px above the feet, mostly ahead
+            Particle t = FindFirefly(c.X + c.Facing * 110f, c.Y - 95f, 230f, 75f);
+            if (t == null) return false;
+            if (_rand.Next(0, 3) == 0) { c.NetCooldown = 150; return false; }   // not this one
+            c.NetTarget = t;
+            c.State = RainCharacter.StateNetApproach;
+            c.Timer = 220;
+            return true;
+        }
+
+        private void EndNet(RainCharacter c, bool turn)
+        {
+            ReleaseNet(c, false);
+            c.State = RainCharacter.StateWalk;
+            c.Timer = 240 + _rand.Next(0, 300);
+            c.FrameTick = 0;
+            c.NetPhase = 0;
+            c.NetCooldown = 600 + _rand.Next(0, 600);     // 10-20 s before the next try
+            if (turn) c.Facing = -c.Facing;
+        }
+
+        private void StartNetRelease(RainCharacter c)
+        {
+            c.NetJar = null;
+            c.State = RainCharacter.StateNetRelease;
+            c.Timer = c.NetFlies.Count > 0 ? 70 : 50;
+        }
+
+        /// <summary>After a catch: take it to the nearest standing jar with room, or let it go.</summary>
+        private void DecideAfterCatch(RainCharacter c)
+        {
+            FireflyJar j = Jars != null ? Jars.NearestJarWithRoom(c.X, c.Window, 900f) : null;
+            if (j == null) { StartNetRelease(c); return; }
+            c.NetJar = j;
+            c.State = RainCharacter.StateNetCarry;
+            c.Timer = 1500;
+            c.FrameTick = 0;
+        }
+
+        private static void AnimateWalk(RainCharacter c)
+        {
+            if (++c.FrameTick >= WalkFrameTicks)
+            {
+                c.FrameTick = 0;
+                c.Frame = (c.Frame + 1) % CharacterSprites.WalkFrames;
+            }
+        }
+
+        /// <summary>The net's rim during the swing, sweeping from the middle picture to the end picture.</summary>
+        private static PointF SwingRim(RainCharacter c, float p)
+        {
+            CharacterFrame a = c.Facing > 0 ? c.Sprites.NetSwingRight[1] : c.Sprites.NetSwingLeft[1];
+            CharacterFrame b = c.Facing > 0 ? c.Sprites.NetSwingRight[2] : c.Sprites.NetSwingLeft[2];
+            return new PointF(c.X + a.NetRimX + (b.NetRimX - a.NetRimX) * p, c.Y + a.NetRimY + (b.NetRimY - a.NetRimY) * p);
+        }
+
+        /// <summary>Net states on firefly nights. True if this frame's update for the character is done.</summary>
+        private bool UpdateNet(RainCharacter c, float minX, float maxX)
+        {
+            if (!c.InNetAction)
+            {
+                // Put down (or dropped) with fireflies still in the net
+                if (c.NetFlies.Count > 0 && c.State != RainCharacter.StateWave && c.State != RainCharacter.StateHeld && c.State != RainCharacter.StateFalling)
+                {
+                    if (Jars == null || !c.Sprites.HasNet) ReleaseNet(c, false);
+                    else { DecideAfterCatch(c); return true; }
+                }
+                return false;
+            }
+            if (Jars == null || !c.Sprites.HasNet || _fadingAll) { EndNet(c, false); return true; }
+
+            switch (c.State)
+            {
+                case RainCharacter.StateNetApproach:
+                {
+                    Particle t = c.NetTarget;
+                    float up = t != null ? c.Y - t.Y : 0f;
+                    if (t == null || t.IsFadingOut || c.Timer <= 0 || up < 15f || up > 240f) { EndNet(c, false); return true; }
+                    float rel = t.X - c.X;
+                    if (Math.Abs(rel) > 24f) c.Facing = rel > 0 ? 1 : -1;
+                    float reach = Math.Abs(c.Sprites.NetSwingRight[1].NetRimX);
+                    float ahead = (t.X - c.Facing * reach - c.X) * c.Facing;    // still to walk
+                    bool atEdge = c.Facing > 0 ? c.X >= maxX : c.X <= minX;
+                    if (ahead <= 2f || atEdge)
+                    {
+                        c.State = RainCharacter.StateNetAim;
+                        c.Timer = 30 + _rand.Next(0, 20);
+                        c.NetDodge = _rand.Next(0, 100) < 25;
+                        return true;
+                    }
+                    MoveCharacterBy(c, c.Facing * Math.Min(ahead, WalkSpeed * 1.35f));
+                    AnimateWalk(c);
+                    return true;
+                }
+                case RainCharacter.StateNetAim:
+                {
+                    Particle t = c.NetTarget;
+                    if (t != null && !t.IsFadingOut && Math.Abs(t.X - c.X) > 24f) c.Facing = t.X > c.X ? 1 : -1;
+                    if (c.Timer <= 0)
+                    {
+                        c.State = RainCharacter.StateNetSwing;
+                        c.NetPhase = 0;
+                        c.NetCaughtThisSwing = 0;
+                        c.Timer = NetSwingTicks * 3;
+                    }
+                    return true;
+                }
+                case RainCharacter.StateNetSwing:
+                {
+                    int elapsed = NetSwingTicks * 3 - c.Timer;
+                    c.NetPhase = Math.Max(0, Math.Min(2, elapsed / NetSwingTicks));
+                    if (elapsed >= NetSwingTicks)
+                    {
+                        PointF rim = SwingRim(c, Math.Min(1f, (elapsed - NetSwingTicks) / (float)(NetSwingTicks * 2 - 1)));
+                        if (c.NetDodge)
+                        {
+                            // It saw the net coming and darts away
+                            if (c.NetTarget != null && !c.NetTarget.IsFadingOut) FireflyRenderer.Startle(c.NetTarget, rim.X, rim.Y);
+                            c.NetTarget = null;
+                        }
+                        else if (c.NetCaughtThisSwing < NetPerSwing && c.NetFlies.Count < NetCapacityChar)
+                        {
+                            int room = Math.Min(NetCapacityChar, c.NetFlies.Count + NetPerSwing - c.NetCaughtThisSwing);
+                            c.NetCaughtThisSwing += Jars.CatchInto(c.NetFlies, room, rim.X, rim.Y, 42f);
+                        }
+                    }
+                    if (c.Timer <= 0)
+                    {
+                        c.NetTarget = null;
+                        if (c.NetCaughtThisSwing > 0) { c.State = RainCharacter.StateNetLook; c.Timer = 120 + _rand.Next(0, 60); }
+                        else StartNetRelease(c);     // missed: holds the net up for a moment
+                    }
+                    return true;
+                }
+                case RainCharacter.StateNetLook:
+                    if (c.Timer <= 0) DecideAfterCatch(c);
+                    return true;
+                case RainCharacter.StateNetCarry:
+                {
+                    FireflyJar j = c.NetJar;
+                    if (!Jars.JarUsable(j, c.Window) || c.Timer <= 0) { StartNetRelease(c); return true; }
+                    float reach = Math.Abs(c.Sprites.NetSwingRight[2].NetRimX);
+                    float rel = j.X - c.X;
+                    if (Math.Abs(rel) > reach + 20f) c.Facing = rel > 0 ? 1 : -1;
+                    float d = (j.X - c.Facing * reach) - c.X;
+                    float step = WalkSpeed * 1.2f;
+                    if (Math.Abs(d) <= step + 0.5f)
+                    {
+                        MoveCharacterBy(c, d);
+                        c.State = RainCharacter.StateNetEmpty;
+                        c.NetPhase = 0;
+                        c.Timer = 26;
+                        return true;
+                    }
+                    MoveCharacterBy(c, Math.Sign(d) * step);
+                    AnimateWalk(c);
+                    return true;
+                }
+                case RainCharacter.StateNetEmpty:
+                {
+                    if (c.NetPhase == 9)
+                    {
+                        if (c.Timer <= 0) EndNet(c, _rand.Next(0, 2) == 0);   // done: walk on
+                        return true;
+                    }
+                    if (!Jars.JarUsable(c.NetJar, c.Window))
+                    {
+                        if (c.NetFlies.Count > 0) StartNetRelease(c);
+                        else EndNet(c, false);
+                        return true;
+                    }
+                    if (c.Timer <= 0)
+                    {
+                        if (c.NetFlies.Count > 0)
+                        {
+                            JarFly f = c.NetFlies[c.NetFlies.Count - 1];
+                            c.NetFlies.RemoveAt(c.NetFlies.Count - 1);
+                            if (!Jars.PutInJar(c.NetJar, f)) { c.NetFlies.Add(f); StartNetRelease(c); return true; }
+                            c.Timer = 16;
+                        }
+                        if (c.NetFlies.Count == 0) { c.NetPhase = 9; c.Timer = 40; }
+                    }
+                    return true;
+                }
+                case RainCharacter.StateNetRelease:
+                    if (c.NetFlies.Count > 0 && c.Timer <= 45) ReleaseNet(c, false);
+                    if (c.Timer <= 0) EndNet(c, false);
+                    return true;
+            }
+            return false;
+        }
+
+        // ------------------------------------------------------------------
+        // Firefly nights: stopping at a standing jar
+        // ------------------------------------------------------------------
+
+        private const float JarWatchGap = 34f;    // character X to jar centre while watching (standing)
+        private const float JarCrouchGap = 40f;   // the same when crouching (jar_look / crouch picture): knees clear of the jar
+
+        private bool JarStanding(FireflyJar j, RainCharacter c)
+        {
+            return j != null && Jars != null && Jars.Jars.Contains(j) && !j.Grabbed && !j.Carried && !j.Falling && j.Alpha > 0.5f && j.Window == c.Window;
+        }
+
+        /// <summary>The other character watching (or walking up to) the same jar, or null.</summary>
+        private RainCharacter OtherWatcher(RainCharacter c, FireflyJar j)
+        {
+            foreach (RainCharacter o in _characters)
+            {
+                if (o != c && !o.Leaving && o.State == RainCharacter.StateJarWatch && o.WatchJar == j) return o;
+            }
+            return null;
+        }
+
+        /// <summary>A standing jar right ahead: stop beside it and watch the fireflies (empty jar: walk on or turn away).</summary>
+        private bool ReactToJar(RainCharacter c)
+        {
+            if (Jars == null) return false;
+            if (c.LastJar != null && (!Jars.Jars.Contains(c.LastJar) || Math.Abs(c.LastJar.X - c.X) > 160f)) c.LastJar = null;
+            foreach (FireflyJar j in Jars.Jars)
+            {
+                if (j == c.LastJar || !JarStanding(j, c)) continue;
+                float ahead = (j.X - c.X) * c.Facing;
+                if (ahead < 20f || ahead > 44f) continue;
+                c.LastJar = j;
+                if (j.Flies.Count == 0)
+                {
+                    if (_rand.Next(0, 2) == 0) { c.Facing = -c.Facing; return true; }   // nothing to see: turn back
+                    return false;                                                       // or just walk past
+                }
+                RainCharacter other = OtherWatcher(c, j);
+                int side;
+                if (other != null)
+                {
+                    int count = 0;
+                    foreach (RainCharacter o in _characters) if (o.State == RainCharacter.StateJarWatch && o.WatchJar == j) count++;
+                    if (count >= 2) return false;
+                    float otherSide = other.JarHeading ? other.JarSpotX - j.X : other.X - j.X;
+                    side = otherSide >= 0f ? -1 : 1;           // the other side of the jar
+                }
+                else
+                {
+                    side = -c.Facing;                          // this side: just in front of the jar
+                }
+                c.WatchJar = j;
+                c.State = RainCharacter.StateJarWatch;
+                c.JarHeading = true;
+                c.JarSpotX = j.X + side * (c.Sprites.HasJarLook ? JarCrouchGap : JarWatchGap);
+                c.JarGreetTimer = 40 + _rand.Next(0, 30);
+                c.Timer = 900;                                 // walking there; replaced on arrival
+                return true;
+            }
+            return false;
+        }
+
+        private void EndJarWatch(RainCharacter c, bool turn)
+        {
+            c.State = RainCharacter.StateWalk;
+            c.Timer = 240 + _rand.Next(0, 300);
+            c.FrameTick = 0;
+            c.WatchJar = null;
+            c.JarHeading = false;
+            if (turn) c.Facing = -c.Facing;
+        }
+
+        private void UpdateJarWatch(RainCharacter c)
+        {
+            FireflyJar j = c.WatchJar;
+            if (!JarStanding(j, c)) { EndJarWatch(c, false); return; }
+            if (c.JarHeading)
+            {
+                float d = c.JarSpotX - c.X;
+                if (Math.Abs(d) <= WalkSpeed + 0.5f)
+                {
+                    MoveCharacterBy(c, d);
+                    c.JarHeading = false;
+                    c.Facing = j.X >= c.X ? 1 : -1;
+                    c.Timer = 240 + _rand.Next(0, 180);          // 4-7 s
+                    RainCharacter o = OtherWatcher(c, j);
+                    if (o != null && !o.JarHeading)
+                    {
+                        int t = 300 + _rand.Next(0, 180);           // together they stay a little longer
+                        c.Timer = t;
+                        o.Timer = Math.Max(o.Timer, t);
+                    }
+                    return;
+                }
+                c.Facing = d > 0 ? 1 : -1;
+                MoveCharacterBy(c, c.Facing * WalkSpeed);
+                AnimateWalk(c);
+                if (c.Timer <= 0) EndJarWatch(c, false);
+                return;
+            }
+            if (j.Flies.Count == 0) { EndJarWatch(c, _rand.Next(0, 2) == 0); return; }   // they were let out
+
+            // The fireflies inside answer the look with a flash together
+            if (--c.JarGreetTimer <= 0)
+            {
+                Jars.GreetJar(j);
+                c.JarGreetTimer = 150 + _rand.Next(0, 90);
+            }
+            if (c.Timer <= 0)
+            {
+                RainCharacter o = OtherWatcher(c, j);
+                if (o == null && TryJarAction(c, j)) return;       // alone: sometimes move the jar or open it
+                EndJarWatch(c, _rand.Next(0, 10) < 4);
+                if (o != null && !o.JarHeading) o.Timer = Math.Min(o.Timer, 50 + _rand.Next(0, 60));   // the other one goes too
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Firefly nights: moving a jar somewhere else, opening a full one
+        // ------------------------------------------------------------------
+
+        /// <summary>After watching a jar alone: a full one is sometimes opened, any one is sometimes carried elsewhere.</summary>
+        private bool TryJarAction(RainCharacter c, FireflyJar j)
+        {
+            if (Jars == null || c.JarActCooldown > 0 || _fadingAll) return false;
+            if (j.Flies.Count >= FireflyJarManager.JarCapacity && c.Sprites.HasJarOpen && _rand.Next(0, 2) == 0)
+            {
+                // Feels sorry for a full jar: lets a few out
+                c.WatchJar = null;
+                c.JarHeading = false;
+                c.CarryJar = j;
+                c.Facing = j.X >= c.X ? 1 : -1;
+                MoveCharacterBy(c, (j.X - c.Facing * c.Sprites.JarOpenReach) - c.X);   // reach the lid
+                c.State = RainCharacter.StateJarOpen;
+                c.JarPhase = 0;
+                c.Timer = 24;
+                c.JarReleaseLeft = Math.Min(j.Flies.Count, 3 + _rand.Next(0, 3));
+                return true;
+            }
+            bool netHeading = false;
+            foreach (RainCharacter o in _characters) if (o.NetJar == j) netHeading = true;
+            if (c.Sprites.HasJarCarry && j.Window == IntPtr.Zero && c.Window == IntPtr.Zero && !netHeading && _rand.Next(0, 10) < 3)
+            {
+                c.WatchJar = null;
+                c.JarHeading = false;
+                c.CarryJar = j;
+                c.State = RainCharacter.StateJarPickup;
+                c.Timer = 36;
+                return true;
+            }
+            c.JarActCooldown = 600;
+            return false;
+        }
+
+        /// <summary>Somewhere else on the taskbar, away from the other jars.</summary>
+        private float PickJarDestination(RainCharacter c, int screenW)
+        {
+            float best = c.X + (c.X < screenW * 0.5f ? 350f : -350f);
+            for (int tries = 0; tries < 8; tries++)
+            {
+                int dir = _rand.Next(0, 2) == 0 ? -1 : 1;
+                float x = c.X + dir * (260f + (float)_rand.NextDouble() * 300f);
+                if (x < 110f || x > screenW - 110f) continue;
+                bool clear = true;
+                foreach (FireflyJar o in Jars.Jars) if (o != c.CarryJar && Math.Abs(o.X - x) < 90f) clear = false;
+                if (clear) return x;
+            }
+            return Math.Max(110f, Math.Min(screenW - 110f, best));
+        }
+
+        /// <summary>Carrying (or about to carry) a jar: put it back down in front of the feet.</summary>
+        private void DropCarriedJar(RainCharacter c)
+        {
+            FireflyJar j = c.CarryJar;
+            c.CarryJar = null;
+            if (j == null || Jars == null || !j.Carried) return;
+            float x = c.X + c.Facing * 24f;
+            Jars.PutDownJar(j, x, c.Y, c.Window, c.WinOffsetX + (x - c.X));
+        }
+
+        private void EndJarAction(RainCharacter c, bool turn)
+        {
+            DropCarriedJar(c);
+            c.CarryJar = null;
+            c.State = RainCharacter.StateWalk;
+            c.Timer = 240 + _rand.Next(0, 300);
+            c.FrameTick = 0;
+            c.JarPhase = 0;
+            c.JarActCooldown = 1800 + _rand.Next(0, 1200);   // 30-50 s
+            if (turn) c.Facing = -c.Facing;
+        }
+
+        private void UpdateJarAction(RainCharacter c, int screenW)
+        {
+            FireflyJar j = c.CarryJar;
+            if (Jars == null || j == null || _fadingAll || !Jars.Jars.Contains(j) || j.Grabbed) { EndJarAction(c, false); return; }
+
+            switch (c.State)
+            {
+                case RainCharacter.StateJarPickup:
+                    if (j.Falling || j.Window != c.Window) { EndJarAction(c, false); return; }
+                    if (c.Timer <= 0)
+                    {
+                        if (!Jars.PickUpJar(j)) { EndJarAction(c, false); return; }
+                        c.State = RainCharacter.StateJarCarry;
+                        c.JarPhase = 0;                        // stands up with it, smiling
+                        c.Timer = 70;
+                        c.JarTargetX = PickJarDestination(c, screenW);
+                        c.Facing = c.JarTargetX >= c.X ? 1 : -1;
+                        CharacterFrame pf = c.CurrentFrame;
+                        if (pf != null && pf.HasJar) { j.X = c.X + pf.JarX; j.Y = c.Y + pf.JarY + FireflyJarManager.JarH * 0.5f; }
+                    }
+                    return;
+
+                case RainCharacter.StateJarCarry:
+                {
+                    if (!j.Carried) { EndJarAction(c, false); return; }
+                    if (c.JarPhase == 0)
+                    {
+                        if (c.Timer <= 0) { c.JarPhase = 1; c.Timer = 2000; c.FrameTick = 0; }
+                    }
+                    else
+                    {
+                        float d = c.JarTargetX - c.X;
+                        if (Math.Abs(d) <= WalkSpeed + 0.5f || c.Timer <= 0)
+                        {
+                            // Put it down here
+                            c.State = RainCharacter.StateJarPutDown;
+                            c.JarPhase = 0;
+                            c.Timer = 40;
+                            float x = c.X + c.Facing * JarCrouchGap;
+                            Jars.PutDownJar(j, x, c.Y, IntPtr.Zero, 0f);
+                            return;
+                        }
+                        c.Facing = d > 0 ? 1 : -1;
+                        MoveCharacterBy(c, c.Facing * WalkSpeed);
+                        AnimateWalk(c);
+                    }
+                    // The jar goes along in their hands
+                    CharacterFrame cf = c.CurrentFrame;
+                    if (cf != null && cf.HasJar) { j.X = c.X + cf.JarX; j.Y = c.Y + cf.JarY + FireflyJarManager.JarH * 0.5f; }
+                    return;
+                }
+
+                case RainCharacter.StateJarPutDown:
+                    if (c.Timer <= 0)
+                    {
+                        // Look at it in its new place for a moment, then walk on
+                        c.CarryJar = null;
+                        c.State = RainCharacter.StateJarWatch;
+                        c.WatchJar = j;
+                        c.LastJar = j;
+                        c.JarHeading = false;
+                        c.Facing = j.X >= c.X ? 1 : -1;
+                        c.Timer = 150;
+                        c.JarGreetTimer = 30;
+                        c.JarActCooldown = 1800 + _rand.Next(0, 1200);
+                    }
+                    return;
+
+                case RainCharacter.StateJarOpen:
+                    if (c.JarPhase == 0)
+                    {
+                        if (c.Timer <= 0)
+                        {
+                            if (c.JarReleaseLeft > 0 && Jars.ReleaseOneSwirling(j, -c.Facing))
+                            {
+                                c.JarReleaseLeft--;
+                                c.Timer = 14;
+                            }
+                            else
+                            {
+                                c.JarPhase = 1;                // watch them fly away
+                                c.Timer = 150 + _rand.Next(0, 60);
+                            }
+                        }
+                    }
+                    else if (c.Timer <= 0)
+                    {
+                        c.LastJar = j;
+                        EndJarAction(c, _rand.Next(0, 2) == 0);
+                    }
+                    return;
+            }
+        }
+
+        /// <summary>A lit jar next to a character throws its green light on them (strongest on the side facing it).</summary>
+        private void DrawJarLight(Graphics g, RainCharacter c, CharacterFrame f, int x, int y)
+        {
+            if (Jars == null || c.State == RainCharacter.StateHeld || c.State == RainCharacter.StateFalling) return;
+            float best = 0f;
+            int side = 1;
+            foreach (FireflyJar j in Jars.Jars)
+            {
+                if (j.Grabbed || j.Carried || j.Window != c.Window || Math.Abs(j.Y - c.Y) > 30f) continue;
+                float dx = j.X - c.X, dist = Math.Abs(dx);
+                if (dist > 110f) continue;
+                float near = dist <= 40f ? 1f : 1f - (dist - 40f) / 70f;
+                float v = near * Math.Min(1f, FireflyJarManager.JarLight(j) / 3f);
+                if (v > best) { best = v; side = dx >= 0f ? 1 : -1; }
+            }
+            best *= c.Alpha;
+            if (best < 0.03f) return;
+            Bitmap lit = CharacterSprites.JarLitOverlay(f, side);
+            if (lit == null) return;
+            using (ImageAttributes ia = new ImageAttributes())
+            {
+                ColorMatrix cm = new ColorMatrix();
+                cm.Matrix33 = Math.Min(1f, best * 0.9f);
+                ia.SetColorMatrix(cm);
+                g.DrawImage(lit, new Rectangle(x, y, lit.Width, lit.Height), 0, 0, lit.Width, lit.Height, GraphicsUnit.Pixel, ia);
+            }
+        }
+
+        /// <summary>Fireflies in the net: inside the net in the picture, or a drawn net when the pose has none.</summary>
+        private static void DrawCharacterNet(Graphics g, RainCharacter c, CharacterFrame f, float hop)
+        {
+            bool carryNoNetImage = c.State == RainCharacter.StateNetCarry && !f.HasNet;
+            if (c.NetFlies.Count == 0 && !carryNoNetImage) return;
+            if (f.HasNet)
+            {
+                FireflyJarManager.DrawFliesInBag(g, c.X + f.NetBagX, c.Y + f.NetBagY + hop, c.NetFlies, c.Alpha);
+                return;
+            }
+            if (c.State == RainCharacter.StateWave) return;
+            bool held = c.State == RainCharacter.StateHeld || c.State == RainCharacter.StateFalling;
+            float hx = c.X + c.Facing * (held ? 16f : 7f);
+            float hy = c.Y + hop - (held ? 92f : 68f);
+            FireflyJarManager.DrawNetAt(g, hx, hy, c.Facing, held ? -8f : -48f, 0.72f, c.NetFlies, c.Alpha, true);
+        }
+
+        // ------------------------------------------------------------------
+        // Bus stops
+        // ------------------------------------------------------------------
+
+        public int BusStopCount { get { return _stops.Count; } }
+        public IList<BusStop> BusStops { get { return _stops.AsReadOnly(); } }
+
+        /// <summary>Puts a bus stop on the taskbar (at most 2). False if the limit is reached or the picture is missing.</summary>
+        public bool AddBusStop(float x)
+        {
+            if (_fadingAll || _stops.Count >= MaxBusStops || BusStopSprite.Get() == null) return false;
+            int w = _screenW > 0 ? _screenW : 1920;
+            if (x < 0f) x = w * (_stops.Count == 0 ? 0.36f : 0.7f);
+            BusStopSprite sp = BusStopSprite.Get();
+            BusStop s = new BusStop();
+            s.X = Math.Max(-sp.RoofLeft + 10f, Math.Min(w - sp.RoofRight - 10f, x));
+            s.Y = _floorY;
+            _stops.Add(s);
+            return true;
+        }
+
+        public BusStop HitBusStop(float x, float y)
+        {
+            BusStopSprite sp = BusStopSprite.Get();
+            if (sp == null) return null;
+            for (int i = _stops.Count - 1; i >= 0; i--)
+            {
+                BusStop s = _stops[i];
+                if (x >= s.X + sp.RoofLeft && x <= s.X + sp.RoofRight && y >= s.Y + sp.RoofTop && y <= s.Y + 4f) return s;
+            }
+            return null;
+        }
+
+        /// <summary>Right-click: removes the bus stop; anyone sheltering in it walks on.</summary>
+        public void RemoveBusStop(BusStop s)
+        {
+            if (s == null) return;
+            EvictStop(s);
+            _stops.Remove(s);
+            if (_dragStop == s) _dragStop = null;
+        }
+
+        private void EvictStop(BusStop s)
+        {
+            for (int i = 0; i < _characters.Count; i++)
+            {
+                RainCharacter c = _characters[i];
+                if (c.Shelter != s) continue;
+                bool wasIn = c.InShelter;
+                LeaveShelter(c);
+                if (wasIn) { c.State = RainCharacter.StateWalk; c.Timer = 240; }
+            }
+        }
+
+        private void LeaveShelter(RainCharacter c)
+        {
+            if (c.Shelter != null) c.Shelter.ClearSeat(c);
+            c.Shelter = null;
+            c.Seat = -1;
+            c.ShelterHeading = false;
+            c.ShelterSit = false;
+            c.ShelterLeaving = false;
+        }
+
+        private static float StopSeatX(BusStop s, int seat)
+        {
+            BusStopSprite sp = BusStopSprite.Get();
+            if (sp == null || seat < 0) return s.X;
+            return s.X + sp.SeatX[Math.Min(seat, sp.SeatX.Length - 1)];
+        }
+
+        /// <summary>
+        /// Walking past a bus stop: sometimes go in to shelter. A planned seat is reserved straight away
+        /// (two seats for a pair). Returns true when they head for the stop.
+        /// </summary>
+        private bool TryShelter(RainCharacter c)
+        {
+            BusStopSprite sp = BusStopSprite.Get();
+            if (sp == null || c.Shelter != null) return false;
+            for (int i = 0; i < _stops.Count; i++)
+            {
+                BusStop s = _stops[i];
+                if (s == c.LastStop || s.Grabbed || s.Falling || s.Window != c.Window) continue;
+                if (c.X < s.X + sp.BenchLeft - 20f || c.X > s.X + sp.BenchRight + 20f) continue;
+                c.LastStop = s;
+                if (c.Partner != null && c.Partner.LastStop != s) c.Partner.LastStop = s;
+                if (_rand.Next(0, 100) >= 55) return false;   // walks on this time
+
+                RainCharacter partner = (c.Partner != null && c.IsLeader) ? c.Partner : null;
+                int free = (s.Seats[0] == null ? 1 : 0) + (s.Seats[1] == null ? 1 : 0);
+                bool sit = c.Sprites.HasSit && _rand.Next(0, 100) < 60 && free >= (partner != null ? 2 : 1);
+                if (partner != null && !partner.Sprites.HasSit) sit = false;
+
+                c.Shelter = s;
+                c.ShelterHeading = true;
+                c.ShelterSit = sit;
+                if (sit)
+                {
+                    // A pair takes both seats; the boy (leader) on the far side in his walking direction
+                    int mine = partner != null ? (c.Facing > 0 ? 1 : 0) : s.FreeSeat();
+                    if (partner == null && free == 2) mine = _rand.Next(0, 2);
+                    c.Seat = mine;
+                    s.Seats[mine] = c;
+                    c.ShelterTargetX = StopSeatX(s, mine);
+                    if (partner != null)
+                    {
+                        int other = 1 - mine;
+                        partner.Seat = other;
+                        s.Seats[other] = partner;
+                        partner.Shelter = s;
+                    }
+                }
+                else
+                {
+                    float lo = s.X + sp.BenchLeft + 10f, hi = s.X + sp.BenchRight - 10f;
+                    c.ShelterTargetX = Math.Max(lo, Math.Min(hi, c.X + c.Facing * (30f + (float)_rand.NextDouble() * 50f)));
+                    if (partner != null) { partner.Shelter = s; partner.Seat = -1; }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>At the stop: close the umbrella (side pose), sit or stand for a while, then open it and walk on.</summary>
+        private void UpdateShelterState(RainCharacter c)
+        {
+            if (c.Shelter == null || !_stops.Contains(c.Shelter))
+            {
+                LeaveShelter(c);
+                c.State = RainCharacter.StateWalk;
+                c.Timer = 240;
+                return;
+            }
+            if (c.Timer > 0) return;
+
+            if (c.State == RainCharacter.StateShelterSide && !c.ShelterLeaving)
+            {
+                if (c.ShelterSit && c.Seat >= 0)
+                {
+                    c.State = RainCharacter.StateSit;
+                    c.Timer = 300 + _rand.Next(0, 300);      // 5-10 s
+                }
+                else
+                {
+                    c.State = RainCharacter.StateShelterFront;
+                    c.Timer = 300 + _rand.Next(0, 250);
+                }
+            }
+            else if (c.State == RainCharacter.StateSit || c.State == RainCharacter.StateShelterFront)
+            {
+                c.State = RainCharacter.StateShelterSide;   // stands up, opens the umbrella
+                c.ShelterLeaving = true;
+                c.Facing = _rand.Next(0, 2) == 0 ? -1 : 1;
+                c.Timer = 40;
+            }
+            else
+            {
+                BusStop s = c.Shelter;
+                LeaveShelter(c);
+                if (c.Partner != null) { c.Partner.Shelter = null; s.ClearSeat(c.Partner); c.Partner.Seat = -1; }
+                c.LastStop = s;
+                c.State = RainCharacter.StateWalk;
+                c.Timer = 300 + _rand.Next(0, 300);
+            }
+        }
+
+        private void PlaceBusStop(BusStop s, WindowManager winMgr)
+        {
+            BusStopSprite sp = BusStopSprite.Get();
+            s.Grabbed = false;
+            s.Window = IntPtr.Zero;
+            s.Vy = 0f;
+            if (winMgr != null && sp != null)
+            {
+                List<WindowInfo> windows = winMgr.ActiveWindows;
+                for (int w = 0; w < windows.Count; w++)
+                {
+                    Rectangle r = windows[w].Bounds;
+                    if (s.X + sp.BenchLeft >= r.Left && s.X + sp.BenchRight <= r.Right && s.Y >= r.Top - 50 && s.Y <= r.Top + 25)
+                    {
+                        s.Y = r.Top;
+                        s.Window = windows[w].Handle;
+                        s.WinOffsetX = s.X - r.Left;
+                        s.Falling = false;
+                        return;
+                    }
+                }
+            }
+            if (s.Y >= _floorY - 45) { s.Y = _floorY; s.Falling = false; return; }
+            s.Falling = true;
+            s.PrevY = s.Y;
+        }
+
+        private void UpdateBusStops(WindowManager winMgr)
+        {
+            for (int i = _stops.Count - 1; i >= 0; i--)
+            {
+                BusStop s = _stops[i];
+                if (_fadingAll)
+                {
+                    s.Alpha -= 0.03f;
+                    if (s.Alpha <= 0f) { EvictStop(s); _stops.RemoveAt(i); continue; }
+                }
+                if (s.Grabbed) continue;
+
+                if (s.Window != IntPtr.Zero)
+                {
+                    Rectangle r;
+                    bool moved;
+                    if (winMgr != null && winMgr.TryGetWindowCurrentBounds(s.Window, out r, out moved))
+                    {
+                        s.X = r.Left + s.WinOffsetX;
+                        s.Y = r.Top;
+                    }
+                    else
+                    {
+                        EvictStop(s);
+                        s.Window = IntPtr.Zero;
+                        s.Falling = true;
+                        s.PrevY = s.Y;
+                    }
+                }
+                else if (s.Falling)
+                {
+                    s.PrevY = s.Y;
+                    s.Vy = Math.Min(16f, s.Vy + 0.9f);
+                    s.Y += s.Vy;
+                    if (s.Y >= _floorY)
+                    {
+                        s.Y = _floorY; s.Falling = false; s.Vy = 0f;
+                        for (int k = 0; k < 6; k++) AddRipple(s.X + (k - 2.5f) * 30f, SurfaceY(s.X), 14f);
+                    }
+                }
+            }
+        }
+
+        private void DrawBusStops(Graphics g)
+        {
+            BusStopSprite sp = _stops.Count > 0 ? BusStopSprite.Get() : null;
+            if (sp == null) return;
+            for (int i = 0; i < _stops.Count; i++)
+            {
+                BusStop s = _stops[i];
+                int x = (int)Math.Round(s.X - sp.OffsetX);
+                int y = (int)Math.Round(s.Y - sp.OffsetY);
+                if (s.Alpha >= 0.99f)
+                {
+                    g.DrawImage(sp.Image, x, y, sp.Image.Width, sp.Image.Height);
+                }
+                else
+                {
+                    using (ImageAttributes ia = new ImageAttributes())
+                    {
+                        ColorMatrix cm = new ColorMatrix();
+                        cm.Matrix33 = Math.Max(0f, s.Alpha);
+                        ia.SetColorMatrix(cm);
+                        g.DrawImage(sp.Image, new Rectangle(x, y, sp.Image.Width, sp.Image.Height), 0, 0, sp.Image.Width, sp.Image.Height, GraphicsUnit.Pixel, ia);
+                    }
                 }
             }
         }
@@ -646,11 +1559,11 @@ namespace BoWeather.Particles
         /// <summary>The schoolgirl and schoolboy walking towards each other: stop face to face.</summary>
         private bool TryMeet(RainCharacter c)
         {
-            if (c.MeetCooldown > 0 || c.Partner != null || c.MeetWith != null) return false;
+            if (c.MeetCooldown > 0 || c.Partner != null || c.MeetWith != null || c.Shelter != null) return false;
             for (int i = 0; i < _characters.Count; i++)
             {
                 RainCharacter o = _characters[i];
-                if (o == c || o.Kind == c.Kind || o.Leaving || o.Partner != null || o.MeetWith != null || o.MeetCooldown > 0) continue;
+                if (o == c || o.Kind == c.Kind || o.Leaving || o.Partner != null || o.MeetWith != null || o.MeetCooldown > 0 || o.Shelter != null) continue;
                 if (o.State != RainCharacter.StateWalk || o.Window != c.Window) continue;
                 float gap = (o.X - c.X) * c.Facing;
                 if (gap <= 0f || gap > 78f || o.Facing == c.Facing) continue;
@@ -693,7 +1606,7 @@ namespace BoWeather.Particles
                     if (f == null || c.Alpha <= 0.01f) continue;
 
                     float hop = 0f;
-                    if (c.State == RainCharacter.StateWave && !c.Sprites.HasWave)
+                    if (c.State == RainCharacter.StateWave && (c.NightMode ? !c.Sprites.HasWaveNoUmbrella : !c.Sprites.HasWave))
                     {
                         hop = -Math.Abs((float)Math.Sin(c.Timer * 0.22f)) * 7f;  // little happy hops until a wave image exists
                     }
@@ -715,11 +1628,39 @@ namespace BoWeather.Particles
                         }
                     }
 
+                    if (c.NightMode)
+                    {
+                        DrawJarLight(g, c, f, x, y);
+                        if (c.CarryJar != null && c.CarryJar.Carried && f.HasJar)
+                            FireflyJarManager.DrawFliesInHeldJar(g, c.X + f.JarX, c.Y + f.JarY + hop, c.CarryJar.Flies, c.Alpha);
+                        DrawCharacterNet(g, c, f, hop);
+                    }
+
                     // A small heart rises when clicked, and between the two when they meet
                     if (c.State == RainCharacter.StateWave)
                     {
                         float t = 1f - c.Timer / 100f;
                         DrawHeart(g, c.X + c.Facing * 14f, c.Y - f.OffsetY + 52f - t * 26f, 6f, Math.Min(1f, (1f - t) * 2f) * c.Alpha);
+                    }
+                    else if (c.State == RainCharacter.StateSit && c.Kind == "girl" && c.Shelter != null)
+                    {
+                        RainCharacter other = c.Shelter.Seats[c.Seat == 0 ? 1 : 0];
+                        if (other != null && other.Kind == "boy" && other.State == RainCharacter.StateSit)
+                        {
+                            float mx = (c.X + other.X) * 0.5f;
+                            float bob = (float)Math.Sin(_tick * 0.05f) * 3f;
+                            DrawHeart(g, mx, c.Y - f.OffsetY + 30f + bob, 6f, 0.85f * c.Alpha);
+                        }
+                    }
+                    else if (c.State == RainCharacter.StateJarWatch && !c.JarHeading && c.Kind == "girl" && c.WatchJar != null)
+                    {
+                        // The two of them watching the same jar
+                        RainCharacter other = OtherWatcher(c, c.WatchJar);
+                        if (other != null && other.Kind == "boy" && !other.JarHeading)
+                        {
+                            float bob = (float)Math.Sin(_tick * 0.05f) * 3f;
+                            DrawHeart(g, c.WatchJar.X, c.Y - f.OffsetY + 26f + bob, 6f, 0.85f * c.Alpha);
+                        }
                     }
                     else if (c.State == RainCharacter.StateMeet && c.MeetWith != null && c.Kind == "girl")
                     {
@@ -739,7 +1680,8 @@ namespace BoWeather.Particles
         {
             CancelTool();
             _fadingAll = true;
-            _rainbowFrame = 0;
+            _rainbowFrame = NightMode ? -1 : 0;
+            foreach (RainCharacter c in _characters) { ReleaseNet(c, true); DropCarriedJar(c); }   // the weather changes: nets open, jars put down
         }
 
         public void StopFadingAll()
@@ -849,7 +1791,19 @@ namespace BoWeather.Particles
                 {
                     // A character: a click makes it wave, a drag picks it up
                     RainCharacter ch = HitCharacter(x, y);
-                    if (ch == null) return false;
+                    if (ch == null)
+                    {
+                        BusStop st = HitBusStop(x, y);
+                        if (st == null) return false;
+                        EvictStop(st);
+                        _dragStop = st;
+                        st.Grabbed = true;
+                        st.Falling = false;
+                        st.Window = IntPtr.Zero;
+                        st.GrabOffsetX = x - st.X;
+                        st.GrabOffsetY = y - st.Y;
+                        return true;
+                    }
                     _dragChar = ch;
                     _charDragging = false;
                     _pressX = x; _pressY = y;
@@ -890,13 +1844,25 @@ namespace BoWeather.Particles
                 _dragVx = _dragVx * 0.6f + dx * 0.4f;
             }
 
+            if (_dragStop != null)
+            {
+                _dragStop.X = x - _dragStop.GrabOffsetX;
+                _dragStop.Y = y - _dragStop.GrabOffsetY;
+            }
+
             if (_dragChar != null)
             {
                 if (!_charDragging && (Math.Abs(x - _pressX) > 6f || Math.Abs(y - _pressY) > 6f))
                 {
                     _charDragging = true;
                     Unpair(_dragChar);
+                    LeaveShelter(_dragChar);
                     _dragChar.Window = IntPtr.Zero;
+                    if (_dragChar.InNetAction) _dragChar.NetCooldown = 600 + _rand.Next(0, 400);
+                    _dragChar.NetTarget = null;    // a full net comes along; after landing they decide again
+                    _dragChar.NetJar = null;
+                    DropCarriedJar(_dragChar);
+                    if (_dragChar.InJarAction) _dragChar.JarActCooldown = 1200;
                     _dragChar.State = RainCharacter.StateHeld;
                 }
                 if (_charDragging)
@@ -911,7 +1877,7 @@ namespace BoWeather.Particles
         /// <summary>True while a character or standing bucket is being dragged (can move to another monitor).</summary>
         public bool HasTransferableDrag
         {
-            get { return (_dragChar != null && _charDragging) || _dragBucket != null; }
+            get { return (_dragChar != null && _charDragging) || _dragBucket != null || _dragStop != null; }
         }
 
         /// <summary>
@@ -939,6 +1905,22 @@ namespace BoWeather.Particles
                 dst._dragChar = c;
                 dst._charDragging = true;
                 dst._pressX = dstX; dst._pressY = dstY;
+                dst._toolX = dstX; dst._toolY = dstY; dst._prevToolX = dstX;
+                return true;
+            }
+
+            if (_dragStop != null)
+            {
+                if (dst._stops.Count >= MaxBusStops) return false;
+                BusStop s = _dragStop;
+                _stops.Remove(s);
+                _dragStop = null;
+                _toolDown = false;
+                s.Window = IntPtr.Zero;
+                s.X = dstX - s.GrabOffsetX;
+                s.Y = dstY - s.GrabOffsetY;
+                dst._stops.Add(s);
+                dst._dragStop = s;
                 dst._toolX = dstX; dst._toolY = dstY; dst._prevToolX = dstX;
                 return true;
             }
@@ -971,6 +1953,11 @@ namespace BoWeather.Particles
                 PlaceBucket(_dragBucket, winMgr);
                 _dragBucket = null;
             }
+            if (_dragStop != null)
+            {
+                PlaceBusStop(_dragStop, winMgr);
+                _dragStop = null;
+            }
             if (_dragChar != null)
             {
                 if (_charDragging) PlaceCharacter(_dragChar, winMgr);
@@ -990,6 +1977,13 @@ namespace BoWeather.Particles
                 _dragBucket.Falling = _dragBucket.Y < _floorY - 2f;
                 _dragBucket.PrevY = _dragBucket.Y;
                 _dragBucket = null;
+            }
+            if (_dragStop != null)
+            {
+                _dragStop.Grabbed = false;
+                _dragStop.Falling = _dragStop.Y < _floorY - 2f;
+                _dragStop.PrevY = _dragStop.Y;
+                _dragStop = null;
             }
             if (_dragChar != null)
             {
@@ -1032,6 +2026,7 @@ namespace BoWeather.Particles
             UpdateMop(held);
             UpdateDraggedBucket();
             UpdatePlacedBuckets(winMgr);
+            UpdateBusStops(winMgr);
             UpdateCharacters(winMgr);
             UpdateDrops(winMgr);
             UpdatePuddles(raining);
@@ -1303,6 +2298,8 @@ namespace BoWeather.Particles
                     g.FillEllipse(db, d.X - 1.6f, d.Y - 2.6f, 3.2f, 4.4f);
                 }
             }
+
+            DrawBusStops(g);
 
             for (int i = 0; i < _buckets.Count; i++)
             {

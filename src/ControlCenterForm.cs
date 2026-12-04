@@ -561,6 +561,16 @@ namespace BoWeather
                 DrawActionButton(g, _btnChristmasRect, "autumn", leafText,
                     leafBg, leafFg, _hoveredBtn == 4 ? leafHover : leafBg, false);
             }
+            else if (featMode == FeatureButtonMode.Fireflies)
+            {
+                // Fireflies: the same button opens the firefly tools and shows the active one
+                Color ffBg = _isDarkMode ? Color.FromArgb(215, 70, 92, 20) : Color.FromArgb(245, 236, 248, 205);
+                Color ffHover = _isDarkMode ? Color.FromArgb(255, 96, 124, 28) : Color.FromArgb(255, 222, 242, 180);
+                Color ffFg = _isDarkMode ? Color.White : Color.FromArgb(255, 70, 100, 15);
+                string ffText = (isId ? "Alat: " : "Tool: ") + FireflyToolsForm.ToolName(FireflyTools.Current, isId);
+                DrawActionButton(g, _btnChristmasRect, "fly", ffText,
+                    ffBg, ffFg, _hoveredBtn == 4 ? ffHover : ffBg, false);
+            }
             else if (featMode == FeatureButtonMode.Rain)
             {
                 // Rain: the same button opens the rain tools and shows the active one
@@ -896,6 +906,7 @@ namespace BoWeather
             {
                 if (clickMode == FeatureButtonMode.Autumn) OpenLeafTools();
                 else if (clickMode == FeatureButtonMode.Rain) OpenRainTools();
+                else if (clickMode == FeatureButtonMode.Fireflies) OpenFireflyTools();
                 else OpenChristmasDecor();
                 return;
             }
@@ -978,7 +989,7 @@ namespace BoWeather
             else _trayManager.SetDensity(DensityLevel.High);
         }
 
-        private enum FeatureButtonMode { Christmas, Autumn, Rain, Hidden }
+        private enum FeatureButtonMode { Christmas, Autumn, Rain, Fireflies, Hidden }
 
         /// <summary>The left feature button follows the season: Christmas decorations in snow,
         /// leaf tools in autumn, rain tools in rain, hidden for the other weathers.</summary>
@@ -988,7 +999,33 @@ namespace BoWeather
             if (fx == EffectType.Snow) return FeatureButtonMode.Christmas;
             if (fx == EffectType.AutumnLeaves) return FeatureButtonMode.Autumn;
             if (fx == EffectType.Rain) return FeatureButtonMode.Rain;
+            if (fx == EffectType.Fireflies) return FeatureButtonMode.Fireflies;
             return FeatureButtonMode.Hidden;
+        }
+
+        public void OpenFireflyTools()
+        {
+            bool isId = (_trayManager != null && _trayManager.CurrentLanguage == AppLanguage.Indonesian);
+            FireflyJarManager jars = _overlay.Particles.FireflyJars;
+            using (FireflyToolsForm form = new FireflyToolsForm(_isDarkMode, isId,
+                delegate { return jars.JarCount; },
+                delegate
+                {
+                    bool placed = false;
+                    _overlay.RunLocked(delegate { placed = jars.AddJar(-1f, -1f, null); });
+                    return placed;
+                },
+                delegate { return _overlay.Particles.NightCharacters.CharacterCount; },
+                delegate(string kind)
+                {
+                    bool added = false;
+                    _overlay.RunLocked(delegate { added = _overlay.Particles.NightCharacters.AddCharacter(kind); });
+                    return added;
+                }))
+            {
+                form.ShowDialog();
+            }
+            Invalidate();
         }
 
         public void OpenRainTools()
@@ -1008,6 +1045,13 @@ namespace BoWeather
                 {
                     bool added = false;
                     _overlay.RunLocked(delegate { added = rain.AddCharacter(kind); });
+                    return added;
+                },
+                delegate { return rain.BusStopCount; },
+                delegate
+                {
+                    bool added = false;
+                    _overlay.RunLocked(delegate { added = rain.AddBusStop(-1f); });
                     return added;
                 }))
             {
