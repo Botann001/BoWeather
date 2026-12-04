@@ -57,6 +57,8 @@ namespace BoWeather
         private bool _hoverClose;
         private bool _dragging;
         private Point _dragCursor, _dragForm;
+        private bool _waitingForSprites = false;
+        private readonly Timer _spriteTimer = new Timer();
 
         private readonly Font _titleFont = new Font("Segoe UI", 16f, FontStyle.Bold, GraphicsUnit.Pixel);
         private readonly Font _subFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -103,6 +105,19 @@ namespace BoWeather
                 _tileRects[i] = new Rectangle(PAD + col * (tileW + 10), top + row * (tileH + 10), tileW, tileH);
             }
             _placeRect = new Rectangle(PAD, _tileRects[3].Bottom + 10, w - PAD * 2, 62);
+
+            // Start loading the character images if that hasn't happened yet, and repaint once they are in
+            CharacterSprites.PreloadAsync();
+            _spriteTimer.Interval = 150;
+            _spriteTimer.Tick += delegate
+            {
+                if (!_waitingForSprites) return;
+                bool ready = true;
+                foreach (string k in CharKinds)
+                    if (CharacterSprites.IsAvailable(k) && CharacterSprites.TryGetLoaded(k) == null) ready = false;
+                if (ready) { _waitingForSprites = false; Invalidate(); }
+            };
+            _spriteTimer.Start();
             int halfW = (w - PAD * 2 - 10) / 2;
             _charRects[0] = new Rectangle(PAD, _placeRect.Bottom + 10, halfW, 64);
             _charRects[1] = new Rectangle(PAD + halfW + 10, _placeRect.Bottom + 10, halfW, 64);
@@ -213,13 +228,24 @@ namespace BoWeather
                 Rectangle r = _charRects[i];
                 bool can = CanAddCharacter(i);
                 DrawTile(g, r, false, _hover == 5 + i && can, can, accent);
-                CharacterSpriteSet sprites = CharacterSprites.IsAvailable(CharKinds[i]) ? CharacterSprites.Get(CharKinds[i]) : null;
+                // Never load images while painting (that left the panel blank for ~1 s): use them once preloaded
+                CharacterSpriteSet sprites = CharacterSprites.TryGetLoaded(CharKinds[i]);
                 if (sprites != null && sprites.IdleRight != null)
                 {
                     Bitmap img = sprites.IdleRight.Image;
                     float s = Math.Min(52f / img.Height, 40f / img.Width);
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                     g.DrawImage(img, r.X + 10 + (40 - img.Width * s) / 2f, r.Y + 6, img.Width * s, img.Height * s);
+                }
+                else
+                {
+                    // Simple person placeholder until the images are ready
+                    using (SolidBrush pb = new SolidBrush(Color.FromArgb(120, textMain)))
+                    {
+                        g.FillEllipse(pb, r.X + 24, r.Y + 12, 12, 12);
+                        using (GraphicsPath body = VectorIcons.CreateRoundedRect(new RectangleF(r.X + 22, r.Y + 26, 16, 26), 6f)) g.FillPath(pb, body);
+                    }
+                    _waitingForSprites = true;
                 }
                 using (SolidBrush nb = new SolidBrush(can ? textMain : textMuted))
                 {
@@ -359,6 +385,8 @@ namespace BoWeather
         {
             if (disposing)
             {
+                _spriteTimer.Stop();
+                _spriteTimer.Dispose();
                 Region r = Region;
                 Region = null;
                 if (r != null) r.Dispose();

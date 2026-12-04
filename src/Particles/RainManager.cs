@@ -961,6 +961,7 @@ namespace BoWeather.Particles
             _floorY = floorY;
             EnsureColumns(screenW);
             _tick += 1f;
+            if (raining) CharacterSprites.PreloadAsync();   // also covers starting the app in rain (no-op after the first call)
 
             _cursorOnScreen = mouseX > -9000;
             if (_cursorOnScreen && _dragBucket == null)

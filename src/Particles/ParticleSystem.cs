@@ -109,7 +109,11 @@ namespace BoWeather.Particles
 
             // Puddles dry up and a rainbow shows for a few seconds when the rain stops
             if (oldEffect == EffectType.Rain) _rainManager.StartFadingAll();
-            if (newEffect == EffectType.Rain) _rainManager.StopFadingAll();
+            if (newEffect == EffectType.Rain)
+            {
+                _rainManager.StopFadingAll();
+                CharacterSprites.PreloadAsync();   // so the Rain Tools panel opens instantly
+            }
 
             // 3. Spawn incoming weather particles scattered across screen with smooth fade-in
             float scale = (_screenWidth * _screenHeight) / (1920f * 1080f);

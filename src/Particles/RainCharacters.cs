@@ -86,6 +86,39 @@ namespace BoWeather.Particles
             return root != null && File.Exists(Path.Combine(root, kind, "walk_right_1.png")) && File.Exists(Path.Combine(root, kind, "idle.png"));
         }
 
+        private static volatile bool _preloadStarted = false;
+
+        /// <summary>Loads both characters on a background thread (started when it starts raining),
+        /// so neither the Rain Tools panel nor "+ character" has to wait for the images.</summary>
+        public static void PreloadAsync()
+        {
+            if (_preloadStarted) return;
+            _preloadStarted = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    foreach (string k in Kinds) if (IsAvailable(k)) Get(k);
+                }
+                catch { }
+            });
+        }
+
+        /// <summary>The sprites if they are already loaded, otherwise null (never blocks).</summary>
+        public static CharacterSpriteSet TryGetLoaded(string kind)
+        {
+            if (!System.Threading.Monitor.TryEnter(_lock)) return null;
+            try
+            {
+                CharacterSpriteSet set;
+                return _cache.TryGetValue(kind, out set) ? set : null;
+            }
+            finally
+            {
+                System.Threading.Monitor.Exit(_lock);
+            }
+        }
+
         /// <summary>Returns the sprites for a character, loading them the first time. Null if the files are missing.</summary>
         public static CharacterSpriteSet Get(string kind)
         {
