@@ -49,7 +49,11 @@ namespace BoWeather
         private bool _dragging;
         private Point _dragCursor, _dragForm;
 
+        private CharacterButtons _charButtons;
+        private CatButton _catButton;
+        private Timer _spriteTimer;
         private readonly Font _titleFont = new Font("Segoe UI", 16f, FontStyle.Bold, GraphicsUnit.Pixel);
+
         private readonly Font _subFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _nameFont = new Font("Segoe UI", 14f, FontStyle.Bold, GraphicsUnit.Pixel);
         private readonly Font _descFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -66,7 +70,7 @@ namespace BoWeather
             StartPosition = FormStartPosition.Manual;
             DoubleBuffered = true;
             KeyPreview = true;
-            Size = new Size(440, 436);
+            Size = new Size(440, 572);
             BackColor = _dark ? Color.FromArgb(18, 22, 34) : Color.FromArgb(245, 249, 255);
             Opacity = 0.97;
 
@@ -88,6 +92,9 @@ namespace BoWeather
                 int col = i % 2, row = i / 2;
                 _tileRects[i] = new Rectangle(PAD + col * (tileW + 10), top + row * (tileH + 10), tileW, tileH);
             }
+            _charButtons = new CharacterButtons(new Rectangle(PAD, _tileRects[3].Bottom + 10, w - PAD * 2, 64), false);
+            _catButton = new CatButton(new Rectangle(PAD, _charButtons.Rect.Bottom + 10, w - PAD * 2, 52));
+            _spriteTimer = _charButtons.StartSpriteTimer(this);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -198,6 +205,9 @@ namespace BoWeather
                 }
             }
 
+            _charButtons.Paint(g, _dark, _isId, textMain, textSub, textMuted, accent);
+            _catButton.Paint(g, _dark, _isId, textMain, textSub, textMuted, accent);
+
             // Footer hint
             using (SolidBrush fb = new SolidBrush(textMuted))
             {
@@ -240,12 +250,13 @@ namespace BoWeather
             {
                 if (_tileRects[i].Contains(e.Location))
                 {
-                    LeafTools.Current = Tools[i];
-                    DialogResult = DialogResult.OK;
-                    Close();
+                    LeafTools.Current = Tools[i];   // the panel stays open; close it with X or Esc
+                    Invalidate();
                     return;
                 }
             }
+            if (_charButtons.MouseDown(e.Location)) { Invalidate(); return; }
+            if (_catButton.MouseDown(e.Location)) { Invalidate(); return; }
             if (e.Y < _tileRects[0].Top)
             {
                 _dragging = true;
@@ -266,13 +277,15 @@ namespace BoWeather
             int hv = -1;
             for (int i = 0; i < 4; i++) if (_tileRects[i].Contains(e.Location)) { hv = i; break; }
             bool hc = _closeRect.Contains(e.Location);
-            if (hv != _hover || hc != _hoverClose)
+            bool charChanged = _charButtons.MouseMove(e.Location);
+            bool catChanged = _catButton.MouseMove(e.Location);
+            if (hv != _hover || hc != _hoverClose || charChanged || catChanged)
             {
                 _hover = hv;
                 _hoverClose = hc;
                 Invalidate();
             }
-            Cursor want = (hv >= 0 || hc) ? Cursors.Hand : Cursors.Default;
+            Cursor want = (hv >= 0 || hc || _charButtons.Clickable || _catButton.Clickable) ? Cursors.Hand : Cursors.Default;
             if (Cursor != want) Cursor = want;
         }
 
@@ -287,6 +300,8 @@ namespace BoWeather
             base.OnMouseLeave(e);
             _hover = -1;
             _hoverClose = false;
+            _charButtons.MouseLeave();
+            _catButton.MouseLeave();
             Invalidate();
         }
 
@@ -300,6 +315,7 @@ namespace BoWeather
         {
             if (disposing)
             {
+                if (_spriteTimer != null) { _spriteTimer.Stop(); _spriteTimer.Dispose(); }
                 Region r = Region;
                 Region = null;
                 if (r != null) r.Dispose();

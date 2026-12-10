@@ -74,6 +74,9 @@ namespace BoWeather
 
         // Footer
         private Rectangle _footerRect;
+        private CharacterButtons _charButtons;
+        private CatButton _catButton;
+        private Timer _spriteTimer;
         private Rectangle _behindToggleRect;
         private Rectangle _btnTakeAllDownRect;
 
@@ -109,7 +112,7 @@ namespace BoWeather
             StartPosition = FormStartPosition.Manual;
             DoubleBuffered = true;
 
-            Size = new Size(440, 668);
+            Size = new Size(440, 724);
             BackColor = _isDarkMode ? Color.FromArgb(18, 22, 34) : Color.FromArgb(245, 249, 255);
             Opacity = 0.96;
 
@@ -128,6 +131,7 @@ namespace BoWeather
             _btnFont = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
 
             CalculateLayout();
+            _spriteTimer = _charButtons.StartSpriteTimer(this);
         }
 
         private void UpdateRegion()
@@ -156,18 +160,18 @@ namespace BoWeather
 
             // 2. Hero Card: Christmas Tree
             int heroY = 66;
-            _heroCardRect = new Rectangle(pad, heroY, w - pad * 2, 78);
+            _heroCardRect = new Rectangle(pad, heroY, w - pad * 2, 72);
             int btnW = 86;
             int btnH = 34;
             _btnPlantRect = new Rectangle(_heroCardRect.Right - btnW - 12, _heroCardRect.Y + (_heroCardRect.Height - btnH) / 2, btnW, btnH);
 
             // 3. Grid of 20 Tiles (4x5)
-            int gridY = _heroCardRect.Bottom + 12;
+            int gridY = _heroCardRect.Bottom + 10;
             int tileW = 94;
-            int tileH = 84;
+            int tileH = 74;
             int totalGridW = w - pad * 2;
             int gapX = (totalGridW - COLS * tileW) / (COLS - 1);
-            int gapY = 8;
+            int gapY = 6;
 
             for (int r = 0; r < ROWS; r++)
             {
@@ -180,8 +184,10 @@ namespace BoWeather
                 }
             }
 
-            // 4. Footer Bar
-            int footerY = ClientSize.Height - 48;
+            // 4. + Characters, + Cat, then the footer bar
+            _charButtons = new CharacterButtons(new Rectangle(pad, _tileRects[TOTAL_TILES - 1].Bottom + 8, w - pad * 2, 56), false);
+            _catButton = new CatButton(new Rectangle(pad, _charButtons.Rect.Bottom + 8, w - pad * 2, 52));
+            int footerY = ClientSize.Height - 46;
             _footerRect = new Rectangle(pad, footerY, w - pad * 2, 36);
             _behindToggleRect = new Rectangle(_footerRect.X + 102, footerY + 4, 156, 28);
             int takeBtnW = 140;
@@ -281,9 +287,9 @@ namespace BoWeather
             }
 
             // 3D Tree preview inside hero card
-            if (!ChristmasAssets.DrawTreeHero(g, _heroCardRect.X + 40f, _heroCardRect.Y + 39f, 48f, 58f))
+            if (!ChristmasAssets.DrawTreeHero(g, _heroCardRect.X + 40f, _heroCardRect.Y + 36f, 44f, 54f))
             {
-                Draw3DTreePreview(g, _heroCardRect.X + 40f, _heroCardRect.Y + 54f, 44f, 58f);
+                Draw3DTreePreview(g, _heroCardRect.X + 40f, _heroCardRect.Y + 50f, 40f, 54f);
             }
 
             // Tree labels
@@ -294,11 +300,11 @@ namespace BoWeather
                 : "A beautiful 3D Christmas tree with lights and ornaments.";
             using (SolidBrush tb = new SolidBrush(textMain))
             {
-                g.DrawString(heroTitle, _heroTitleFont, tb, heroTextX, _heroCardRect.Y + 16);
+                g.DrawString(heroTitle, _heroTitleFont, tb, heroTextX, _heroCardRect.Y + 12);
             }
             using (SolidBrush sb = new SolidBrush(textMuted))
             {
-                Rectangle textR = new Rectangle(heroTextX, _heroCardRect.Y + 38, _heroCardRect.Width - 176, 32);
+                Rectangle textR = new Rectangle(heroTextX, _heroCardRect.Y + 34, _heroCardRect.Width - 176, 32);
                 g.DrawString(heroSub, _heroSubFont, sb, textR);
             }
 
@@ -351,9 +357,9 @@ namespace BoWeather
 
                 // 3D Tile Icon in upper area
                 float iconCx = tr.X + tr.Width * 0.5f;
-                float iconCy = tr.Y + 33;
-                if (!ChristmasVectorDecor.Draw(g, id, iconCx, iconCy, 56f, 52f, -1f) &&
-                    !ChristmasAssets.DrawIcon(g, id, iconCx, iconCy, 52f, 48f))
+                float iconCy = tr.Y + 26;
+                if (!ChristmasVectorDecor.Draw(g, id, iconCx, iconCy, 46f, 44f, -1f) &&
+                    !ChristmasAssets.DrawIcon(g, id, iconCx, iconCy, 44f, 42f))
                 {
                     Draw3DIcon(g, id, iconCx, iconCy);
                 }
@@ -364,10 +370,13 @@ namespace BoWeather
                     StringFormat lsf = new StringFormat();
                     lsf.Alignment = StringAlignment.Center;
                     lsf.LineAlignment = StringAlignment.Center;
-                    Rectangle lr = new Rectangle(tr.X, tr.Bottom - 24, tr.Width, 20);
+                    Rectangle lr = new Rectangle(tr.X, tr.Bottom - 22, tr.Width, 18);
                     g.DrawString(activeLabels[i], _tileLabelFont, lb, lr, lsf);
                 }
             }
+
+            _charButtons.Paint(g, _isDarkMode, _isIndonesian, textMain, textSub, textMuted, Color.FromArgb(220, 60, 60));
+            _catButton.Paint(g, _isDarkMode, _isIndonesian, textMain, textSub, textMuted, Color.FromArgb(220, 60, 60));
 
             // 5. Footer Bar
             string countText = _isIndonesian ? (_mgr.TotalItemCount + "/30 terpasang") : (_mgr.TotalItemCount + " of 30 up");
@@ -1137,6 +1146,9 @@ namespace BoWeather
                     return;
                 }
 
+                if (_charButtons.MouseDown(e.Location)) { Invalidate(); return; }
+                if (_catButton.MouseDown(e.Location)) { Invalidate(); return; }
+
                 // Drag form from header or empty area
                 if (e.Y < _heroCardRect.Y || e.Y > _footerRect.Y)
                 {
@@ -1239,7 +1251,9 @@ namespace BoWeather
             bool hb = _behindToggleRect.Contains(e.Location);
             if (hb != _hoverBehind) { _hoverBehind = hb; needRepaint = true; }
 
-            bool anyHover = hc || hh || (ht >= 0) || hta || hb;
+            if (_charButtons.MouseMove(e.Location)) needRepaint = true;
+            if (_catButton.MouseMove(e.Location)) needRepaint = true;
+            bool anyHover = hc || hh || (ht >= 0) || hta || hb || _charButtons.Clickable || _catButton.Clickable;
             Cursor targetCursor = anyHover ? Cursors.Hand : Cursors.Default;
             if (Cursor != targetCursor) Cursor = targetCursor;
 
@@ -1254,6 +1268,8 @@ namespace BoWeather
             _hoveredTile = -1;
             _hoverTakeAll = false;
             _hoverBehind = false;
+            _charButtons.MouseLeave();
+            _catButton.MouseLeave();
             Cursor = Cursors.Default;
             Invalidate();
         }
@@ -1268,6 +1284,7 @@ namespace BoWeather
         {
             if (disposing)
             {
+                if (_spriteTimer != null) { _spriteTimer.Stop(); _spriteTimer.Dispose(); }
                 if (Region != null)
                 {
                     Region oldRegion = Region;

@@ -44,40 +44,34 @@ namespace BoWeather
         private readonly bool _isId;
         private readonly Func<int> _bucketCount;
         private readonly Func<bool> _placeBucket;
-        private readonly Func<int> _characterCount;
-        private readonly Func<string, bool> _addCharacter;
         private readonly Rectangle[] _tileRects = new Rectangle[4];
         private Rectangle _placeRect;
         private Rectangle _stopRect;                                  // + bus stop
         private readonly Func<int> _stopCount;
         private readonly Func<bool> _addStop;
-        private readonly Rectangle[] _charRects = new Rectangle[2];   // + girl, + boy
-        private static readonly string[] CharKinds = { "girl", "boy" };
-        private static readonly string[] CharNamesId = { "Siswi", "Siswa" };
-        private static readonly string[] CharNamesEn = { "Schoolgirl", "Schoolboy" };
         private Rectangle _closeRect;
-        private int _hover = -1;          // 0..3 tools, 4 = place bucket, 5..6 = characters
+        private int _hover = -1;          // 0..3 tools, 4 = place bucket, 7 = bus stop
         private bool _hoverClose;
         private bool _dragging;
         private Point _dragCursor, _dragForm;
-        private bool _waitingForSprites = false;
-        private readonly Timer _spriteTimer = new Timer();
+        private readonly Timer _spriteTimer;
 
+        private CharacterButtons _charButtons;
+        private CatButton _catButton;
         private readonly Font _titleFont = new Font("Segoe UI", 16f, FontStyle.Bold, GraphicsUnit.Pixel);
+
         private readonly Font _subFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _nameFont = new Font("Segoe UI", 14f, FontStyle.Bold, GraphicsUnit.Pixel);
         private readonly Font _descFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _howFont = new Font("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
 
         public RainToolsForm(bool isDarkMode, bool isIndonesian, Func<int> bucketCount, Func<bool> placeBucket,
-            Func<int> characterCount, Func<string, bool> addCharacter, Func<int> stopCount, Func<bool> addStop)
+            Func<int> stopCount, Func<bool> addStop)
         {
             _dark = isDarkMode;
             _isId = isIndonesian;
             _bucketCount = bucketCount;
             _placeBucket = placeBucket;
-            _characterCount = characterCount;
-            _addCharacter = addCharacter;
             _stopCount = stopCount;
             _addStop = addStop;
 
@@ -87,7 +81,7 @@ namespace BoWeather
             StartPosition = FormStartPosition.Manual;
             DoubleBuffered = true;
             KeyPreview = true;
-            Size = new Size(440, 552);
+            Size = new Size(440, 614);
             BackColor = _dark ? Color.FromArgb(18, 22, 34) : Color.FromArgb(245, 249, 255);
             Opacity = 0.97;
 
@@ -113,29 +107,15 @@ namespace BoWeather
             _placeRect = new Rectangle(PAD, _tileRects[3].Bottom + 10, placeW, 62);
             _stopRect = new Rectangle(PAD + placeW + 10, _tileRects[3].Bottom + 10, placeW, 62);
 
-            // Start loading the character images if that hasn't happened yet, and repaint once they are in
-            CharacterSprites.PreloadAsync();
-            _spriteTimer.Interval = 150;
-            _spriteTimer.Tick += delegate
-            {
-                if (!_waitingForSprites) return;
-                bool ready = true;
-                foreach (string k in CharKinds)
-                    if (CharacterSprites.IsAvailable(k) && CharacterSprites.TryGetLoaded(k) == null) ready = false;
-                if (ready) { _waitingForSprites = false; Invalidate(); }
-            };
-            _spriteTimer.Start();
-            int halfW = (w - PAD * 2 - 10) / 2;
-            _charRects[0] = new Rectangle(PAD, _placeRect.Bottom + 10, halfW, 64);
-            _charRects[1] = new Rectangle(PAD + halfW + 10, _placeRect.Bottom + 10, halfW, 64);
+            _charButtons = new CharacterButtons(new Rectangle(PAD, _placeRect.Bottom + 10, w - PAD * 2, 64), true);
+            _spriteTimer = _charButtons.StartSpriteTimer(this);
+            _catButton = new CatButton(new Rectangle(PAD, _charButtons.Rect.Bottom + 10, w - PAD * 2, 52));
         }
 
         private int BucketCount { get { return _bucketCount != null ? _bucketCount() : 0; } }
         private bool CanPlace { get { return BucketCount < RainManager.MaxPlacedBuckets; } }
-        private int CharacterCount { get { return _characterCount != null ? _characterCount() : 0; } }
         private int StopCount { get { return _stopCount != null ? _stopCount() : 0; } }
         private bool CanAddStop { get { return StopCount < RainManager.MaxBusStops && BusStopSprite.Get() != null; } }
-        private bool CanAddCharacter(int i) { return CharacterCount < RainManager.MaxCharacters && CharacterSprites.IsAvailable(CharKinds[i]); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -251,48 +231,14 @@ namespace BoWeather
                 g.DrawString(desc, _howFont, db, _stopRect.X + 54, _stopRect.Y + 34);
             }
 
-            // Add a character
-            for (int i = 0; i < 2; i++)
-            {
-                Rectangle r = _charRects[i];
-                bool can = CanAddCharacter(i);
-                DrawTile(g, r, false, _hover == 5 + i && can, can, accent);
-                // Never load images while painting (that left the panel blank for ~1 s): use them once preloaded
-                CharacterSpriteSet sprites = CharacterSprites.TryGetLoaded(CharKinds[i]);
-                if (sprites != null && sprites.IdleRight != null)
-                {
-                    Bitmap img = sprites.IdleRight.Image;
-                    float s = Math.Min(52f / img.Height, 40f / img.Width);
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(img, r.X + 10 + (40 - img.Width * s) / 2f, r.Y + 6, img.Width * s, img.Height * s);
-                }
-                else
-                {
-                    // Simple person placeholder until the images are ready
-                    using (SolidBrush pb = new SolidBrush(Color.FromArgb(120, textMain)))
-                    {
-                        g.FillEllipse(pb, r.X + 24, r.Y + 12, 12, 12);
-                        using (GraphicsPath body = VectorIcons.CreateRoundedRect(new RectangleF(r.X + 22, r.Y + 26, 16, 26), 6f)) g.FillPath(pb, body);
-                    }
-                    _waitingForSprites = true;
-                }
-                using (SolidBrush nb = new SolidBrush(can ? textMain : textMuted))
-                {
-                    g.DrawString("+ " + (_isId ? CharNamesId[i] : CharNamesEn[i]), _nameFont, nb, r.X + 56, r.Y + 12);
-                }
-                using (SolidBrush db = new SolidBrush(textSub))
-                {
-                    string cd = !CharacterSprites.IsAvailable(CharKinds[i]) ? (_isId ? "Gambar tidak ditemukan" : "Images not found")
-                        : (_isId ? "Di layar: " : "On screen: ") + CharacterCount + "/" + RainManager.MaxCharacters;
-                    g.DrawString(cd, _howFont, db, r.X + 56, r.Y + 34);
-                }
-            }
+            _charButtons.Paint(g, _dark, _isId, textMain, textSub, textMuted, accent);
+            _catButton.Paint(g, _dark, _isId, textMain, textSub, textMuted, accent);
 
             using (SolidBrush fb = new SolidBrush(textMuted))
             {
                 StringFormat fc = new StringFormat();
                 fc.Alignment = StringAlignment.Center;
-                g.DrawString(_isId ? "Klik kanan: ember = tumpahkan/buang · karakter = pulang · halte = buang" : "Right-click: bucket = pour/remove · character = home · stop = remove",
+                g.DrawString(_isId ? "Klik kanan: ember = tumpahkan/buang · karakter = penampilan · halte = buang" : "Right-click: bucket = pour/remove · character = outfit · stop = remove",
                     _howFont, fb, new RectangleF(PAD, h - 30, w - PAD * 2, 18), fc);
             }
         }
@@ -332,40 +278,23 @@ namespace BoWeather
             {
                 if (_tileRects[i].Contains(e.Location))
                 {
-                    RainTools.Current = Tools[i];
-                    DialogResult = DialogResult.OK;
-                    Close();
+                    RainTools.Current = Tools[i];   // the panel stays open; close it with X or Esc
+                    Invalidate();
                     return;
                 }
             }
+            if (_catButton.MouseDown(e.Location)) { Invalidate(); return; }
             if (_placeRect.Contains(e.Location))
             {
-                if (CanPlace && _placeBucket != null && _placeBucket())
-                {
-                    DialogResult = DialogResult.OK;
-                    Close();
-                }
+                if (CanPlace && _placeBucket != null && _placeBucket()) Invalidate();
                 return;
             }
             if (_stopRect.Contains(e.Location))
             {
-                if (CanAddStop && _addStop != null && _addStop())
-                {
-                    DialogResult = DialogResult.OK;
-                    Close();
-                }
+                if (CanAddStop && _addStop != null && _addStop()) Invalidate();
                 return;
             }
-            for (int i = 0; i < 2; i++)
-            {
-                if (!_charRects[i].Contains(e.Location)) continue;
-                if (CanAddCharacter(i) && _addCharacter != null && _addCharacter(CharKinds[i]))
-                {
-                    DialogResult = DialogResult.OK;
-                    Close();
-                }
-                return;
-            }
+            if (_charButtons.MouseDown(e.Location)) { Invalidate(); return; }
             if (e.Y < _tileRects[0].Top)
             {
                 _dragging = true;
@@ -386,16 +315,17 @@ namespace BoWeather
             int hv = -1;
             for (int i = 0; i < 4; i++) if (_tileRects[i].Contains(e.Location)) { hv = i; break; }
             if (hv < 0 && _placeRect.Contains(e.Location)) hv = 4;
-            for (int i = 0; i < 2 && hv < 0; i++) if (_charRects[i].Contains(e.Location)) hv = 5 + i;
             if (hv < 0 && _stopRect.Contains(e.Location)) hv = 7;
             bool hc = _closeRect.Contains(e.Location);
-            if (hv != _hover || hc != _hoverClose)
+            bool charChanged = _charButtons.MouseMove(e.Location);
+            bool catChanged = _catButton.MouseMove(e.Location);
+            if (hv != _hover || hc != _hoverClose || charChanged || catChanged)
             {
                 _hover = hv;
                 _hoverClose = hc;
                 Invalidate();
             }
-            bool clickable = (hv >= 0 && hv < 4) || (hv == 4 && CanPlace) || (hv >= 5 && hv <= 6 && CanAddCharacter(hv - 5)) || (hv == 7 && CanAddStop) || hc;
+            bool clickable = (hv >= 0 && hv < 4) || (hv == 4 && CanPlace) || (hv == 7 && CanAddStop) || hc || _charButtons.Clickable || _catButton.Clickable;
             Cursor want = clickable ? Cursors.Hand : Cursors.Default;
             if (Cursor != want) Cursor = want;
         }
@@ -411,6 +341,8 @@ namespace BoWeather
             base.OnMouseLeave(e);
             _hover = -1;
             _hoverClose = false;
+            _charButtons.MouseLeave();
+            _catButton.MouseLeave();
             Invalidate();
         }
 

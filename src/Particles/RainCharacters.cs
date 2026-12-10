@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using BoWeather;
 
 namespace BoWeather.Particles
 {
@@ -26,12 +27,25 @@ namespace BoWeather.Particles
         public bool HasJar;         // holding a glass jar (jar_carry_*): where its fireflies glow
         public float JarX, JarY;
 
-        // Light from a firefly jar falling on the character (built on first use): [0] = jar on the left, [1] = on the right
+        // Outfits (CharacterLooks): facing the viewer (hats drawn from the front), part analysis, recoloured pictures
+        public bool Front;
+        public object LookInfo;
+        public Dictionary<string, Bitmap> LookCache;
+
+        // Light from a firefly jar or Christmas tree falling on the character (built on first use): [0] = left, [1] = right
         public Bitmap[] JarLit;
+        public Bitmap[] TreeLit;
     }
 
     public class CharacterSpriteSet
     {
+        // Which outfit these pictures show ("" = the school uniform) and where it can be worn
+        public string Outfit = "";
+        public bool SupportsRain, SupportsNight;
+        // Scale / anchor of the walk cycle, reused when an outfit folder is loaded
+        public Size LoadCanvas;
+        public float LoadScale, LoadAnchorX;
+
         public CharacterFrame[] WalkRight, WalkLeft;
         public CharacterFrame IdleRight, IdleLeft, BackRight, BackLeft, UpRight, UpLeft;
 
@@ -84,6 +98,29 @@ namespace BoWeather.Particles
         public float JarOpenReach;           // jar centre distance in front of the character while opening it
         public CharacterFrame LookUpNightRight, LookUpNightLeft;
         public bool HasLookUpNight;
+
+        // Snow season expressive poses (snowball fight, warming hands, hot cocoa)
+        public CharacterFrame SnowScoopRight, SnowScoopLeft;
+        public CharacterFrame SnowThrow1Right, SnowThrow1Left;
+        public CharacterFrame SnowThrow2Right, SnowThrow2Left;
+        public CharacterFrame SnowHitRight, SnowHitLeft;
+        public bool HasSnowFight;
+        public CharacterFrame WarmHandsRight, WarmHandsLeft;
+        public bool HasWarmHands;
+        public CharacterFrame HotCocoaRight, HotCocoaLeft;
+        public bool HasHotCocoa;
+
+        // Autumn season expressive poses (leaf toss, mini broom sweep, yaki-imo, hot tea)
+        public CharacterFrame LeafScoopRight, LeafScoopLeft;
+        public CharacterFrame LeafTossRight, LeafTossLeft;
+        public bool HasLeafToss;
+        public CharacterFrame LeafSweep1Right, LeafSweep1Left;
+        public CharacterFrame LeafSweep2Right, LeafSweep2Left;
+        public bool HasLeafSweep;
+        public CharacterFrame YakiImoRight, YakiImoLeft;
+        public bool HasYakiImo;
+        public CharacterFrame HotTeaRight, HotTeaLeft;
+        public bool HasHotTea;
     }
     /// <summary>
     /// Loads the rain characters from assets/characters/&lt;kind&gt;/ (walk_right_1..6, idle, look_back,
@@ -144,6 +181,7 @@ namespace BoWeather.Particles
                 try
                 {
                     foreach (string k in Kinds) if (IsAvailable(k)) Get(k);
+                    foreach (string k in Kinds) if (IsAvailable(k)) foreach (string o in OutfitsFor(k)) GetOutfit(k, o);
                 }
                 catch { }
             });
@@ -176,6 +214,76 @@ namespace BoWeather.Particles
                 _cache[kind] = set;
                 return set;
             }
+        }
+
+        /// <summary>Outfit folders of a character (assets/characters/&lt;kind&gt;/outfits/&lt;name&gt;) that have a walk cycle.</summary>
+        public static string[] OutfitsFor(string kind)
+        {
+            List<string> list = new List<string>();
+            try
+            {
+                string root = FindRoot();
+                string dir = root != null ? Path.Combine(Path.Combine(root, kind), "outfits") : null;
+                if (dir != null && Directory.Exists(dir))
+                {
+                    foreach (string d in Directory.GetDirectories(dir))
+                    {
+                        if (File.Exists(Path.Combine(d, "walk_noumbrella_right_1.png")) || File.Exists(Path.Combine(d, "walk_right_1.png")))
+                            list.Add(Path.GetFileName(d));
+                    }
+                }
+            }
+            catch { }
+            list.Sort(StringComparer.OrdinalIgnoreCase);
+            return list.ToArray();
+        }
+
+        /// <summary>The pictures of an outfit (loaded the first time, on the character's scale). Null if missing.</summary>
+        public static CharacterSpriteSet GetOutfit(string kind, string outfit)
+        {
+            if (string.IsNullOrEmpty(outfit)) return Get(kind);
+            lock (_lock)
+            {
+                string key = kind + "/" + outfit;
+                CharacterSpriteSet set;
+                if (_cache.TryGetValue(key, out set)) return set;
+                set = null;
+                try
+                {
+                    CharacterSpriteSet baseSet = Get(kind);
+                    string root = FindRoot();
+                    string dir = root != null ? Path.Combine(Path.Combine(Path.Combine(root, kind), "outfits"), outfit) : null;
+                    if (baseSet != null && dir != null && Directory.Exists(dir))
+                    {
+                        LoadContext ctx = new LoadContext();
+                        ctx.Kind = kind;
+                        ctx.Dir = dir;
+                        ctx.Canvas = baseSet.LoadCanvas;
+                        ctx.Scale = baseSet.LoadScale;
+                        ctx.AnchorX = baseSet.LoadAnchorX;
+                        ctx.KeepWhite = true;
+                        set = LoadSet(ctx, outfit);
+                    }
+                }
+                catch { set = null; }
+                _cache[key] = set;
+                return set;
+            }
+        }
+
+        /// <summary>True if the outfit has pictures for rain (night = false) or firefly nights (night = true).</summary>
+        public static bool OutfitWorksIn(string kind, string outfit, bool night)
+        {
+            CharacterSpriteSet s = GetOutfit(kind, outfit);
+            return s != null && (night ? s.SupportsNight : s.SupportsRain);
+        }
+
+        /// <summary>The pictures a character wears: its chosen outfit when it has pictures for this season, else the uniform.</summary>
+        public static CharacterSpriteSet ForLook(string kind, CharacterLook look, bool night)
+        {
+            CharacterSpriteSet b = Get(kind);
+            if (look == null || string.IsNullOrEmpty(look.Outfit)) return b;
+            return OutfitWorksIn(kind, look.Outfit, night) ? GetOutfit(kind, look.Outfit) : b;
         }
 
         private struct Scan
@@ -281,8 +389,9 @@ namespace BoWeather.Particles
             int[] px = new int[w * h];
             Marshal.Copy(d.Scan0, px, 0, px.Length);
             int y0 = Math.Max(0, body.Bottom - (int)(body.Height * 0.045f));
-            // Short poses (crouching) have a shadow taller than 4.5% of the body: extend the band up while the rows are still shadow
-            int yMin = body.Height < h * 0.45f ? Math.Max(0, body.Bottom - (int)(body.Height * 0.12f)) : y0;
+            // Extend the band upward while rows still contain cool/neutral light-grey ground shadow (without touching warm skin or pink yukata fabric)
+            float maxBand = body.Height < h * 0.45f ? 0.14f : 0.085f;
+            int yMin = Math.Max(0, body.Bottom - (int)(body.Height * maxBand));
             while (y0 > yMin)
             {
                 int light = 0;
@@ -292,7 +401,7 @@ namespace BoWeather.Particles
                     if (((p >> 24) & 255) < 150) continue;
                     int R = (p >> 16) & 255, G = (p >> 8) & 255, B = p & 255;
                     int mx = Math.Max(R, Math.Max(G, B)), mn = Math.Min(R, Math.Min(G, B));
-                    if (mn > 170 && mx - mn < 28) light++;
+                    if (mn > 170 && mx - mn < 28 && B >= R - 2) light++;
                 }
                 if (light < 6) break;
                 y0--;
@@ -306,7 +415,7 @@ namespace BoWeather.Particles
                     if (A < 8) continue;
                     int R = (p >> 16) & 255, G = (p >> 8) & 255, B = p & 255;
                     int mx = Math.Max(R, Math.Max(G, B)), mn = Math.Min(R, Math.Min(G, B));
-                    if (mn > 170 && mx - mn < 28)
+                    if (mn > 170 && mx - mn < 28 && B >= R - 2)
                     {
                         int na = (int)(A * 0.32f);
                         px[y * w + x] = (na << 24) | (12 << 16) | (18 << 8) | 30;
@@ -488,12 +597,57 @@ namespace BoWeather.Particles
             return o;
         }
 
+        /// <summary>
+        /// Warm golden-amber light a lit Christmas tree casts onto a nearby character's silhouette.
+        /// side: -1 = tree on the left, +1 = on the right. Built once per frame and side, then cached.
+        /// </summary>
+        public static Bitmap TreeLitOverlay(CharacterFrame f, int side)
+        {
+            if (f == null || f.Image == null) return null;
+            if (f.TreeLit == null) f.TreeLit = new Bitmap[2];
+            int k = side > 0 ? 1 : 0;
+            if (f.TreeLit[k] != null) return f.TreeLit[k];
+
+            int w = f.Image.Width, h = f.Image.Height;
+            int[] px = new int[w * h];
+            using (Bitmap copy = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(copy)) g.DrawImageUnscaled(f.Image, 0, 0);
+                BitmapData d = copy.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(d.Scan0, px, 0, px.Length);
+                copy.UnlockBits(d);
+            }
+            float lightY = f.OffsetY - 82f;   // mid-upper body & face facing the tall tree
+            for (int y = 0; y < h; y++)
+            {
+                float fy = 1f - Math.Abs(y - lightY) / 98f;
+                fy = 0.14f + 0.86f * Math.Max(0f, Math.Min(1f, fy)) * Math.Max(0f, Math.Min(1f, fy));
+                for (int x = 0; x < w; x++)
+                {
+                    int i = y * w + x;
+                    int a = (px[i] >> 24) & 255;
+                    if (a < 8) { px[i] = 0; continue; }
+                    float u = w > 1 ? x / (float)(w - 1) : 0.5f;
+                    float fx = 0.14f + 0.86f * (float)Math.Pow(side > 0 ? u : 1f - u, 1.8);
+                    int na = (int)(a * fx * fy * 0.52f);
+                    px[i] = (na << 24) | (255 << 16) | (212 << 8) | 118;
+                }
+            }
+            Bitmap o = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            BitmapData od = o.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            Marshal.Copy(px, 0, od.Scan0, px.Length);
+            o.UnlockBits(od);
+            f.TreeLit[k] = o;
+            return o;
+        }
+
         /// <summary>Scale and anchor of the walk cycle; every image on the same canvas size reuses them.</summary>
         private class LoadContext
         {
             public string Kind;
             public string Dir;
             public float SqueezeX = 1f;     // horizontal correction for a pose drawn too wide (1 = none)
+            public bool KeepWhite;          // outfit folders: never clear white pixels in the leg area
             public bool DetectJar;          // look for a held glass jar in front of the chest (jar_carry_* pictures)
             public Size Canvas;
             public float Scale;
@@ -540,7 +694,7 @@ namespace BoWeather.Particles
                 }
                 using (Bitmap fixedImg = WithDarkShadow(b, sc.Body))
                 {
-                    ClearLegGap(fixedImg, sc.Body);
+                    if (!ctx.KeepWhite) ClearLegGap(fixedImg, sc.Body);   // outfits may be white below the waist (yukata)
                     return WithExtras(Build(fixedImg, sc.Body, s, anchorX, OpenCanopy(sc), mirror, ctx.SqueezeX), sc, sc.Body, s, anchorX, mirror);
                 }
             }
@@ -632,10 +786,32 @@ namespace BoWeather.Particles
             ctx.Kind = kind;
             ctx.Dir = Path.Combine(root, kind);
             if (!File.Exists(Path.Combine(ctx.Dir, "walk_right_1.png"))) return null;
+            return LoadSet(ctx, null);
+        }
 
+        /// <summary>
+        /// Loads every pose from ctx.Dir. outfit = null: the character's own folder (defines the scale).
+        /// Otherwise an outfit folder (outfits/&lt;name&gt;) on the same scale; it needs the rain walk
+        /// (walk_right_1..6) and/or the firefly-night walk (walk_noumbrella_right_1..6). Missing poses use
+        /// stand-ins from the same outfit, and actions without pictures (net, jar) are switched off.
+        /// </summary>
+        private static CharacterSpriteSet LoadSet(LoadContext ctx, string outfit)
+        {
+            string kind = ctx.Kind;
             CharacterSpriteSet set = new CharacterSpriteSet();
+            set.Outfit = outfit ?? "";
             int narrowest;
-            if (!LoadWalk(ctx, "walk_right_", "walk_left_", true, out set.WalkRight, out set.WalkLeft, out narrowest)) return null;
+            bool rainWalk = LoadWalk(ctx, "walk_right_", "walk_left_", outfit == null, out set.WalkRight, out set.WalkLeft, out narrowest);
+            if (!rainWalk)
+            {
+                if (outfit == null) return null;
+                // Night-only outfit: its no-umbrella walk stands in for the rain walk
+                if (!LoadWalk(ctx, "walk_noumbrella_right_", "walk_noumbrella_left_", false, out set.WalkRight, out set.WalkLeft, out narrowest)) return null;
+            }
+            set.SupportsRain = rainWalk;
+            set.LoadCanvas = ctx.Canvas;
+            set.LoadScale = ctx.Scale;
+            set.LoadAnchorX = ctx.AnchorX;
 
             if (!LoadPose(ctx, "idle", out set.IdleRight, out set.IdleLeft)) { set.IdleRight = set.WalkRight[narrowest]; set.IdleLeft = set.WalkLeft[narrowest]; }
             if (!LoadPose(ctx, "look_back", out set.BackRight, out set.BackLeft)) { set.BackRight = set.IdleRight; set.BackLeft = set.IdleLeft; }
@@ -691,6 +867,22 @@ namespace BoWeather.Particles
             if (set.HasJarOpen) set.JarOpenReach = Math.Max(20f, set.JarOpenRight.Image.Width - set.JarOpenRight.OffsetX - 9f);
             set.HasLookUpNight = LoadPose(ctx, "look_up_noumbrella", out set.LookUpNightRight, out set.LookUpNightLeft);
 
+            // Expressive winter poses (snowball fight, warming hands, hot cocoa)
+            set.HasSnowFight = LoadPose(ctx, "snow_scoop", out set.SnowScoopRight, out set.SnowScoopLeft)
+                && LoadPose(ctx, "snow_throw_1", out set.SnowThrow1Right, out set.SnowThrow1Left)
+                && LoadPose(ctx, "snow_throw_2", out set.SnowThrow2Right, out set.SnowThrow2Left)
+                && LoadPose(ctx, "snow_hit", out set.SnowHitRight, out set.SnowHitLeft);
+            set.HasWarmHands = LoadPose(ctx, "warm_hands", out set.WarmHandsRight, out set.WarmHandsLeft);
+            set.HasHotCocoa = LoadPose(ctx, "hot_cocoa", out set.HotCocoaRight, out set.HotCocoaLeft);
+
+            // Expressive autumn poses (leaf toss, mini broom sweep, yaki-imo, hot tea)
+            set.HasLeafToss = LoadPose(ctx, "leaf_scoop", out set.LeafScoopRight, out set.LeafScoopLeft)
+                && LoadPose(ctx, "leaf_toss", out set.LeafTossRight, out set.LeafTossLeft);
+            set.HasLeafSweep = LoadPose(ctx, "leaf_sweep_1", out set.LeafSweep1Right, out set.LeafSweep1Left)
+                && LoadPose(ctx, "leaf_sweep_2", out set.LeafSweep2Right, out set.LeafSweep2Left);
+            set.HasYakiImo = LoadPose(ctx, "yaki_imo", out set.YakiImoRight, out set.YakiImoLeft);
+            set.HasHotTea = LoadPose(ctx, "hot_tea", out set.HotTeaRight, out set.HotTeaLeft);
+
             // Butterfly net (firefly nights)
             set.NetSwingRight = new CharacterFrame[3];
             set.NetSwingLeft = new CharacterFrame[3];
@@ -711,6 +903,38 @@ namespace BoWeather.Particles
             }
             set.HasSit = LoadPose(ctx, "sit", out set.SitRight, out set.SitLeft);
             if (!set.HasSit) { set.SitRight = set.ShelterFrontRight; set.SitLeft = set.ShelterFrontLeft; }
+
+            set.SupportsNight = set.WalkNoUmbrellaRight != null;
+            if (!rainWalk)
+            {
+                // Night-only outfit: the rain-only poses (never shown) point at its own standing poses
+                CharacterFrame fr = set.StandFrontRight ?? set.StandNoUmbrellaRight ?? set.WalkRight[narrowest];
+                CharacterFrame fl = set.StandFrontLeft ?? set.StandNoUmbrellaLeft ?? set.WalkLeft[narrowest];
+                CharacterFrame sr = set.StandNoUmbrellaRight ?? fr, sl = set.StandNoUmbrellaLeft ?? fl;
+                set.IdleRight = fr; set.IdleLeft = fl;
+                set.BackRight = set.UpRight = set.DownRight = set.WaveRight = set.HeldRight = fr;
+                set.BackLeft = set.UpLeft = set.DownLeft = set.WaveLeft = set.HeldLeft = fl;
+                set.RainbowRight = set.StandRight = set.ShelterSideRight = sr;
+                set.RainbowLeft = set.StandLeft = set.ShelterSideLeft = sl;
+                set.ShelterFrontRight = set.SitRight = fr;
+                set.ShelterFrontLeft = set.SitLeft = fl;
+                set.HasStand = set.HasDown = set.HasWave = set.HasRainbow = set.HasHeld = set.HasShelter = set.HasSit = false;
+            }
+
+            // Poses facing the viewer (hats are drawn from the front); stand-ins keep their own setting
+            HashSet<CharacterFrame> side = new HashSet<CharacterFrame>();
+            foreach (CharacterFrame[] arr in new CharacterFrame[][] { set.WalkRight, set.WalkLeft, set.WalkNoUmbrellaRight, set.WalkNoUmbrellaLeft })
+                if (arr != null) foreach (CharacterFrame cf in arr) side.Add(cf);
+            side.Add(set.StandRight); side.Add(set.StandLeft); side.Add(set.StandNoUmbrellaRight); side.Add(set.StandNoUmbrellaLeft);
+            side.Add(set.ShelterSideRight); side.Add(set.ShelterSideLeft); side.Add(set.RainbowRight); side.Add(set.RainbowLeft);
+            foreach (CharacterFrame cf in new CharacterFrame[] { set.IdleRight, set.IdleLeft, set.UpRight, set.UpLeft, set.WaveRight, set.WaveLeft,
+                set.HeldRight, set.HeldLeft, set.ShelterFrontRight, set.ShelterFrontLeft, set.SitRight, set.SitLeft, set.StandFrontRight, set.StandFrontLeft,
+                set.WaveNoUmbrellaRight, set.WaveNoUmbrellaLeft, set.HeldNoUmbrellaRight, set.HeldNoUmbrellaLeft,
+                set.WarmHandsRight, set.WarmHandsLeft, set.HotCocoaRight, set.HotCocoaLeft,
+                set.YakiImoRight, set.YakiImoLeft, set.HotTeaRight, set.HotTeaLeft })
+            {
+                if (cf != null && !side.Contains(cf)) cf.Front = true;
+            }
             return set;
         }
     }
@@ -761,6 +985,69 @@ namespace BoWeather.Particles
 
         public bool InJarAction { get { return State >= StateJarPickup && State <= StateJarOpen; } }
 
+        // Snow season activities
+        public const int StateSnowmanWatch = 26;
+        public const int StateTreeWatch = 27;
+        public const int StatePlowReact = 28;
+        public const int StateSnowCatch = 29;
+        public const int StateSnowFight = 30;
+        public const int StateWarmHands = 31;
+        public const int StateHotCocoa = 32;
+        public bool InSnowAction { get { return State >= StateSnowmanWatch && State <= StateHotCocoa; } }
+
+        public Snowball WatchSnowman, LastSnowman;
+        public ChristmasTreeItem WatchTree, LastTree;
+        public bool SnowHeading;
+        public float SnowSpotX;
+        public int PlowPhase;           // 0 = startled hop (!), 1 = watch & wave
+        public int PlowHopTick;         // 0..24 frames for startled hop arc
+        public int PlowCooldown;
+        public int BreathTimer;         // countdown to next warm breath puff
+        public Particle CatchFlake;
+        public int CatchSmileTimer;     // brief happy smile/wave after catching a snowflake
+        public int SnowCatchCooldown;
+        public RainCharacter FightPartner;
+        public int FightPhase;          // 0=position, 1=scoop, 2=windup, 3=throw, 4=wait, 5=hit
+        public int FightRounds;
+        public int FightCooldown;
+        public int CozyCooldown;        // shared cooldown for warm hands / hot cocoa
+
+        // Autumn season activities
+        public const int StateLeafJump = 33;
+        public const int StateBlowerReact = 34;
+        public const int StateLeafCatch = 35;
+        public const int StatePileInspect = 36;
+        public const int StateLeafToss = 37;
+        public const int StateLeafSweep = 38;
+        public const int StateYakiImo = 39;
+        public const int StateHotTea = 40;
+        public bool InAutumnAction { get { return State >= StateLeafJump && State <= StateHotTea; } }
+
+        public LeafPile TargetPile, LastPile;
+        public bool AutumnHeading;
+        public float AutumnSpotX;
+        public int LeafJumpPhase;       // 0=approach takeoff, 1=parabolic leap into pile, 2=landing wave
+        public int LeafJumpTick;        // 0..28 frames
+        public float JumpStartX, JumpTargetX;
+        public int BlowerCooldown;
+        public int BlowerWindDir;
+        public Particle CatchLeaf;
+        public int LeafCatchSmileTimer;
+        public int LeafCatchCooldown;
+        public int HeadLeafTimer;       // >0 while a maple leaf rests on head
+        public int HeadLeafColorIdx;
+        public float HeadLeafAngle;
+        public float HeadLeafOffsetX;
+        public int FootRustleTick;
+        public RainCharacter LeafTossPartner;
+        public int LeafTossPhase;       // 0=position, 1=scoop, 2=toss, 3=enjoy shower, 4=wait partner
+        public int LeafTossRounds;
+        public int LeafTossCooldown;
+        public int SweepTick;           // >=0 sweeping, <0 brief proud smile/wave at end
+        public int SweepLeavesGathered;
+        public int SweepCooldown;
+        public int AutumnCozyCooldown;
+
         public readonly List<JarFly> NetFlies = new List<JarFly>();
         public int NetCooldown;
         public int NetPhase;
@@ -785,6 +1072,8 @@ namespace BoWeather.Particles
 
         public string Kind;
         public CharacterSpriteSet Sprites;
+        public int Slot;                      // schoolgirl / schoolboy 1..4: which saved outfit it wears
+        public CharacterLook Look;
         public float X, Y;                    // Y = feet line
         public float Vy, PrevY;
         public int Facing = 1;
@@ -891,6 +1180,125 @@ namespace BoWeather.Particles
                     case StateFalling:
                         if (s.HasHeldNoUmbrella) return right ? s.HeldNoUmbrellaRight : s.HeldNoUmbrellaLeft;
                         return front ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateSnowmanWatch:
+                        if (SnowHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateTreeWatch:
+                        if (SnowHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                        return front ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StatePlowReact:
+                        if (PlowPhase == 0) return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                        if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                        return front ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateSnowCatch:
+                        if (CatchSmileTimer > 0)
+                        {
+                            if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                            return front ?? (right ? s.IdleRight : s.IdleLeft);
+                        }
+                        if (s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                        return front ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StateSnowFight:
+                        switch (FightPhase)
+                        {
+                            case 0:
+                                if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                                return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                            case 1:
+                                if (s.HasSnowFight) return right ? s.SnowScoopRight : s.SnowScoopLeft;
+                                return s.HasJarLook ? (right ? s.JarLookRight : s.JarLookLeft) : (side ?? (right ? s.IdleRight : s.IdleLeft));
+                            case 2:
+                                if (s.HasSnowFight) return right ? s.SnowThrow1Right : s.SnowThrow1Left;
+                                return side ?? (right ? s.IdleRight : s.IdleLeft);
+                            case 3:
+                                if (s.HasSnowFight) return right ? s.SnowThrow2Right : s.SnowThrow2Left;
+                                return (s.HasWaveNoUmbrella ? (right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft) : side) ?? (right ? s.IdleRight : s.IdleLeft);
+                            case 5:
+                                if (s.HasSnowFight) return right ? s.SnowHitRight : s.SnowHitLeft;
+                                return (s.HasHeldNoUmbrella ? (right ? s.HeldNoUmbrellaRight : s.HeldNoUmbrellaLeft) : front) ?? (right ? s.IdleRight : s.IdleLeft);
+                            default:
+                                return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
+                        }
+                    case StateWarmHands:
+                        if (s.HasWarmHands) return right ? s.WarmHandsRight : s.WarmHandsLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateHotCocoa:
+                        if (s.HasHotCocoa) return right ? s.HotCocoaRight : s.HotCocoaLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateLeafJump:
+                        if (LeafJumpPhase == 0)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (LeafJumpPhase == 1)
+                        {
+                            if (s.HasHeldNoUmbrella) return right ? s.HeldNoUmbrellaRight : s.HeldNoUmbrellaLeft;
+                            return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                        }
+                        if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateBlowerReact:
+                        if (s.HasHeldNoUmbrella) return right ? s.HeldNoUmbrellaRight : s.HeldNoUmbrellaLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateLeafCatch:
+                        if (LeafCatchSmileTimer > 0)
+                        {
+                            if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                            return front ?? (right ? s.IdleRight : s.IdleLeft);
+                        }
+                        if (s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StatePileInspect:
+                        if (AutumnHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (s.HasJarLook) return right ? s.JarLookRight : s.JarLookLeft;
+                        return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateLeafToss:
+                        switch (LeafTossPhase)
+                        {
+                            case 0:
+                                if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                                return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                            case 1:
+                                if (s.HasLeafToss) return right ? s.LeafScoopRight : s.LeafScoopLeft;
+                                return s.HasJarLook ? (right ? s.JarLookRight : s.JarLookLeft) : (side ?? (right ? s.IdleRight : s.IdleLeft));
+                            case 2:
+                                if (s.HasLeafToss) return right ? s.LeafTossRight : s.LeafTossLeft;
+                                return (s.HasWaveNoUmbrella ? (right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft) : front) ?? (right ? s.IdleRight : s.IdleLeft);
+                            case 3:
+                                if (LeafTossPartner == null && s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                                return (s.HasWaveNoUmbrella ? (right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft) : front) ?? (right ? s.IdleRight : s.IdleLeft);
+                            default:
+                                return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
+                        }
+                    case StateLeafSweep:
+                        if (SweepTick < 0)
+                        {
+                            if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                            return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                        }
+                        if (s.HasLeafSweep) return ((SweepTick / 12) % 2 == 0) ? (right ? s.LeafSweep1Right : s.LeafSweep1Left) : (right ? s.LeafSweep2Right : s.LeafSweep2Left);
+                        if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                        return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                    case StateYakiImo:
+                        if (s.HasYakiImo) return right ? s.YakiImoRight : s.YakiImoLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateHotTea:
+                        if (s.HasHotTea) return right ? s.HotTeaRight : s.HotTeaLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
                     default:
                         // looking back / up, waving, held: standing facing the viewer, watching the fireflies
                         return front ?? (right ? s.IdleRight : s.IdleLeft);

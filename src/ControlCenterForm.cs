@@ -582,6 +582,16 @@ namespace BoWeather
                     rainBg, rainFg, _hoveredBtn == 4 ? rainHover : rainBg, false);
             }
 
+            else if (featMode == FeatureButtonMode.Sakura)
+            {
+                // Sakura: the Sakura tools (for now: + Cat)
+                Color skBg = _isDarkMode ? Color.FromArgb(215, 130, 50, 88) : Color.FromArgb(245, 255, 226, 238);
+                Color skHover = _isDarkMode ? Color.FromArgb(255, 160, 64, 108) : Color.FromArgb(255, 255, 208, 226);
+                Color skFg = _isDarkMode ? Color.White : Color.FromArgb(255, 160, 50, 100);
+                DrawActionButton(g, _btnChristmasRect, "sakura", isId ? "Alat Sakura…" : "Sakura Tools…",
+                    skBg, skFg, _hoveredBtn == 4 ? skHover : skBg, false);
+            }
+
             bool plowActive = _overlay.Particles.Snowplow != null && _overlay.Particles.Snowplow.IsActive;
             Color plowBg = _isDarkMode ? Color.FromArgb(215, 180, 95, 10) : Color.FromArgb(245, 254, 240, 195);
             Color plowHover = _isDarkMode ? Color.FromArgb(255, 217, 119, 6) : Color.FromArgb(255, 253, 230, 155);
@@ -907,6 +917,7 @@ namespace BoWeather
                 if (clickMode == FeatureButtonMode.Autumn) OpenLeafTools();
                 else if (clickMode == FeatureButtonMode.Rain) OpenRainTools();
                 else if (clickMode == FeatureButtonMode.Fireflies) OpenFireflyTools();
+                else if (clickMode == FeatureButtonMode.Sakura) OpenSakuraTools();
                 else OpenChristmasDecor();
                 return;
             }
@@ -989,7 +1000,7 @@ namespace BoWeather
             else _trayManager.SetDensity(DensityLevel.High);
         }
 
-        private enum FeatureButtonMode { Christmas, Autumn, Rain, Fireflies, Hidden }
+        private enum FeatureButtonMode { Christmas, Autumn, Rain, Fireflies, Sakura, Hidden }
 
         /// <summary>The left feature button follows the season: Christmas decorations in snow,
         /// leaf tools in autumn, rain tools in rain, hidden for the other weathers.</summary>
@@ -1000,6 +1011,7 @@ namespace BoWeather
             if (fx == EffectType.AutumnLeaves) return FeatureButtonMode.Autumn;
             if (fx == EffectType.Rain) return FeatureButtonMode.Rain;
             if (fx == EffectType.Fireflies) return FeatureButtonMode.Fireflies;
+            if (fx == EffectType.Sakura) return FeatureButtonMode.Sakura;
             return FeatureButtonMode.Hidden;
         }
 
@@ -1014,13 +1026,6 @@ namespace BoWeather
                     bool placed = false;
                     _overlay.RunLocked(delegate { placed = jars.AddJar(-1f, -1f, null); });
                     return placed;
-                },
-                delegate { return _overlay.Particles.NightCharacters.CharacterCount; },
-                delegate(string kind)
-                {
-                    bool added = false;
-                    _overlay.RunLocked(delegate { added = _overlay.Particles.NightCharacters.AddCharacter(kind); });
-                    return added;
                 }))
             {
                 form.ShowDialog();
@@ -1039,13 +1044,6 @@ namespace BoWeather
                     bool placed = false;
                     _overlay.RunLocked(delegate { placed = rain.AddPlacedBucket(-1f); });
                     return placed;
-                },
-                delegate { return rain.CharacterCount; },
-                delegate(string kind)
-                {
-                    bool added = false;
-                    _overlay.RunLocked(delegate { added = rain.AddCharacter(kind); });
-                    return added;
                 },
                 delegate { return rain.BusStopCount; },
                 delegate
@@ -1069,6 +1067,16 @@ namespace BoWeather
                 return new Rectangle(_btnChristmasRect.X, _btnSnowplowRect.Y,
                     _btnSnowplowRect.Right - _btnChristmasRect.X, _btnSnowplowRect.Height);
             }
+        }
+
+        public void OpenSakuraTools()
+        {
+            bool isId = (_trayManager != null && _trayManager.CurrentLanguage == AppLanguage.Indonesian);
+            using (SakuraToolsForm form = new SakuraToolsForm(_isDarkMode, isId))
+            {
+                form.ShowDialog();
+            }
+            Invalidate();
         }
 
         public void OpenLeafTools()

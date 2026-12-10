@@ -43,14 +43,7 @@ namespace BoWeather
         private readonly bool _isId;
         private readonly Func<int> _jarCount;
         private readonly Func<bool> _placeJar;
-        private readonly Func<int> _charCount;
-        private readonly Func<string, bool> _addChar;
-        private readonly Rectangle[] _charRects = new Rectangle[2];
-        private static readonly string[] CharKinds = { "girl", "boy" };
-        private static readonly string[] CharNamesId = { "Siswi", "Siswa" };
-        private static readonly string[] CharNamesEn = { "Schoolgirl", "Schoolboy" };
-        private readonly Timer _spriteTimer = new Timer();
-        private bool _waitingForSprites;
+        private readonly Timer _spriteTimer;
         private readonly Rectangle[] _tileRects = new Rectangle[4];   // 0..2 tools, 3 = place a jar
         private Rectangle _closeRect;
         private int _hover = -1;
@@ -59,21 +52,21 @@ namespace BoWeather
         private Point _dragCursor, _dragForm;
         private readonly List<JarFly> _sample = FireflyJarManager.SampleFlies();
 
+        private CharacterButtons _charButtons;
+        private CatButton _catButton;
         private readonly Font _titleFont = new Font("Segoe UI", 16f, FontStyle.Bold, GraphicsUnit.Pixel);
+
         private readonly Font _subFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _nameFont = new Font("Segoe UI", 14f, FontStyle.Bold, GraphicsUnit.Pixel);
         private readonly Font _descFont = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _howFont = new Font("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
 
-        public FireflyToolsForm(bool isDarkMode, bool isIndonesian, Func<int> jarCount, Func<bool> placeJar,
-            Func<int> charCount, Func<string, bool> addChar)
+        public FireflyToolsForm(bool isDarkMode, bool isIndonesian, Func<int> jarCount, Func<bool> placeJar)
         {
             _dark = isDarkMode;
             _isId = isIndonesian;
             _jarCount = jarCount;
             _placeJar = placeJar;
-            _charCount = charCount;
-            _addChar = addChar;
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -81,7 +74,7 @@ namespace BoWeather
             StartPosition = FormStartPosition.Manual;
             DoubleBuffered = true;
             KeyPreview = true;
-            Size = new Size(440, 512);
+            Size = new Size(440, 574);
             BackColor = _dark ? Color.FromArgb(14, 18, 24) : Color.FromArgb(245, 249, 244);
             Opacity = 0.97;
 
@@ -100,25 +93,13 @@ namespace BoWeather
                 int col = i % 2, row = i / 2;
                 _tileRects[i] = new Rectangle(PAD + col * (tileW + 10), top + row * (tileH + 10), tileW, tileH);
             }
-            _charRects[0] = new Rectangle(PAD, _tileRects[3].Bottom + 10, tileW, 64);
-            _charRects[1] = new Rectangle(PAD + tileW + 10, _tileRects[3].Bottom + 10, tileW, 64);
-
-            CharacterSprites.PreloadAsync();
-            _spriteTimer.Interval = 150;
-            _spriteTimer.Tick += delegate
-            {
-                if (!_waitingForSprites) return;
-                foreach (string k in CharKinds) if (CharacterSprites.IsAvailable(k) && CharacterSprites.TryGetLoaded(k) == null) return;
-                _waitingForSprites = false;
-                Invalidate();
-            };
-            _spriteTimer.Start();
+            _charButtons = new CharacterButtons(new Rectangle(PAD, _tileRects[3].Bottom + 10, w - PAD * 2, 64), false);
+            _spriteTimer = _charButtons.StartSpriteTimer(this);
+            _catButton = new CatButton(new Rectangle(PAD, _charButtons.Rect.Bottom + 10, w - PAD * 2, 52));
         }
 
         private int JarCount { get { return _jarCount != null ? _jarCount() : 0; } }
         private bool CanPlace { get { return JarCount < FireflyJarManager.MaxJars; } }
-        private int CharCount { get { return _charCount != null ? _charCount() : 0; } }
-        private bool CanAddChar(int i) { return CharCount < RainManager.MaxCharacters && CharacterSprites.IsAvailable(CharKinds[i]); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -201,38 +182,9 @@ namespace BoWeather
                 if (selected) DrawCheck(g, r, accent);
             }
 
-            // Characters (no umbrella on a clear night)
-            for (int i = 0; i < 2; i++)
-            {
-                Rectangle r = _charRects[i];
-                bool can = CanAddChar(i);
-                DrawTile(g, r, false, _hover == 4 + i && can, can, accent);
-                CharacterSpriteSet sp = CharacterSprites.TryGetLoaded(CharKinds[i]);
-                CharacterFrame fr = sp == null ? null : (sp.StandFrontRight ?? sp.StandNoUmbrellaRight ?? sp.IdleRight);
-                if (fr != null)
-                {
-                    float s = Math.Min(52f / fr.Image.Height, 40f / fr.Image.Width);
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(fr.Image, r.X + 10 + (40 - fr.Image.Width * s) / 2f, r.Y + 6, fr.Image.Width * s, fr.Image.Height * s);
-                }
-                else
-                {
-                    _waitingForSprites = true;
-                    using (SolidBrush pb = new SolidBrush(Color.FromArgb(120, textMain)))
-                    {
-                        g.FillEllipse(pb, r.X + 24, r.Y + 12, 12, 12);
-                        using (GraphicsPath body = VectorIcons.CreateRoundedRect(new RectangleF(r.X + 22, r.Y + 26, 16, 26), 6f)) g.FillPath(pb, body);
-                    }
-                }
-                using (SolidBrush nb = new SolidBrush(can ? textMain : textMuted))
-                {
-                    g.DrawString("+ " + (_isId ? CharNamesId[i] : CharNamesEn[i]), _nameFont, nb, r.X + 56, r.Y + 12);
-                }
-                using (SolidBrush db = new SolidBrush(textSub))
-                {
-                    g.DrawString((_isId ? "Menonton kunang-kunang · " : "Watches the fireflies · ") + CharCount + "/" + RainManager.MaxCharacters, _howFont, db, r.X + 56, r.Y + 36);
-                }
-            }
+            _charButtons.Paint(g, _dark, _isId, textMain, textSub, textMuted, accent,
+                _isId ? "Kunang-kunang · " : "Fireflies · ");
+            _catButton.Paint(g, _dark, _isId, textMain, textSub, textMuted, accent);
 
             using (SolidBrush fb = new SolidBrush(textMuted))
             {
@@ -277,23 +229,18 @@ namespace BoWeather
             {
                 if (_tileRects[i].Contains(e.Location))
                 {
-                    FireflyTools.Current = Tools[i];
-                    DialogResult = DialogResult.OK;
-                    Close();
+                    FireflyTools.Current = Tools[i];   // the panel stays open; close it with X or Esc
+                    Invalidate();
                     return;
                 }
             }
+            if (_catButton.MouseDown(e.Location)) { Invalidate(); return; }
             if (_tileRects[3].Contains(e.Location))
             {
-                if (CanPlace && _placeJar != null && _placeJar()) { DialogResult = DialogResult.OK; Close(); }
+                if (CanPlace && _placeJar != null && _placeJar()) Invalidate();
                 return;
             }
-            for (int i = 0; i < 2; i++)
-            {
-                if (!_charRects[i].Contains(e.Location)) continue;
-                if (CanAddChar(i) && _addChar != null && _addChar(CharKinds[i])) { DialogResult = DialogResult.OK; Close(); }
-                return;
-            }
+            if (_charButtons.MouseDown(e.Location)) { Invalidate(); return; }
             if (e.Y < _tileRects[0].Top)
             {
                 _dragging = true;
@@ -313,10 +260,11 @@ namespace BoWeather
             }
             int hv = -1;
             for (int i = 0; i < 4; i++) if (_tileRects[i].Contains(e.Location)) { hv = i; break; }
-            for (int i = 0; i < 2 && hv < 0; i++) if (_charRects[i].Contains(e.Location)) hv = 4 + i;
             bool hc = _closeRect.Contains(e.Location);
-            if (hv != _hover || hc != _hoverClose) { _hover = hv; _hoverClose = hc; Invalidate(); }
-            bool clickable = (hv >= 0 && hv < 3) || (hv == 3 && CanPlace) || (hv >= 4 && CanAddChar(hv - 4)) || hc;
+            bool charChanged = _charButtons.MouseMove(e.Location);
+            bool catChanged = _catButton.MouseMove(e.Location);
+            if (hv != _hover || hc != _hoverClose || charChanged || catChanged) { _hover = hv; _hoverClose = hc; Invalidate(); }
+            bool clickable = (hv >= 0 && hv < 3) || (hv == 3 && CanPlace) || hc || _charButtons.Clickable || _catButton.Clickable;
             Cursor want = clickable ? Cursors.Hand : Cursors.Default;
             if (Cursor != want) Cursor = want;
         }
@@ -332,6 +280,8 @@ namespace BoWeather
             base.OnMouseLeave(e);
             _hover = -1;
             _hoverClose = false;
+            _charButtons.MouseLeave();
+            _catButton.MouseLeave();
             Invalidate();
         }
 

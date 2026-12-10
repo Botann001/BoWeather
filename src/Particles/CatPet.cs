@@ -1,0 +1,1629 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+
+namespace BoWeather.Particles
+{
+    /// <summary>The cat's pictures from assets/pet/cat, scaled once to display size (CharacterFrame: X = centre, Y = feet).</summary>
+    public class CatSprites
+    {
+        public const float SitHeight = 58f;          // a sitting cat on screen, in px
+
+        public CharacterFrame[] WalkRight, WalkLeft;
+        public bool NewWalk;                          // walk_right_1..12 or 1..6 (otherwise the 4 old frames)
+        public readonly Dictionary<string, CharacterFrame> Right = new Dictionary<string, CharacterFrame>();
+        public readonly Dictionary<string, CharacterFrame> Left = new Dictionary<string, CharacterFrame>();
+        public readonly Dictionary<string, Bitmap> Fx = new Dictionary<string, Bitmap>();
+        public bool HasHeld;
+
+        public CharacterFrame Pose(string name, int facing)
+        {
+            CharacterFrame f;
+            Dictionary<string, CharacterFrame> d = facing > 0 ? Right : Left;
+            if (d.TryGetValue(name, out f)) return f;
+            return d.TryGetValue("idle_1", out f) ? f : null;
+        }
+
+        public bool Has(string name) { return Right.ContainsKey(name); }
+
+        // ------------------------------------------------------------------
+
+        private static readonly object _lock = new object();
+        private static CatSprites _cache;
+        private static bool _tried;
+
+        /// <summary>Which way each picture looks: +1 right, -1 left, 0 the viewer (never mirrored).</summary>
+        private static readonly Dictionary<string, int> Native = new Dictionary<string, int>
+        {
+            { "idle_1", 0 }, { "idle_2", 0 }, { "idle_3", 0 }, { "idle_blink", 0 },
+            { "sit_front", 0 }, { "sit_tilt", 0 }, { "sit_look_side", 1 }, { "sit_look_back", -1 },
+            { "sleep_curl", -1 }, { "sleep_side", -1 }, { "sleep_stretch", -1 },
+            { "react_surprised", 0 }, { "react_happy", 0 }, { "react_paw", 1 }, { "react_roll", -1 },
+            { "groom", 1 }, { "groom_1", 1 }, { "groom_2", 1 }, { "groom_3", 1 }, { "groom_4", 1 },
+            { "jump_1", 1 }, { "jump_2", 1 }, { "jump_3", 1 }, { "jump_4", 1 },
+            { "stretch", -1 }, { "pounce", 0 }, { "back", 0 }, { "peek", 0 }, { "box", 0 },
+            { "wave_paw", -1 }, { "held", 0 }
+        };
+
+        private static string FindDir()
+        {
+            string asmDir = "";
+            try { asmDir = Path.GetDirectoryName(typeof(CatSprites).Assembly.Location) ?? ""; } catch { }
+            string[] c =
+            {
+                Path.Combine(asmDir, Path.Combine("assets", Path.Combine("pet", "cat"))),
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, Path.Combine("assets", Path.Combine("pet", "cat"))),
+                Path.Combine(Environment.CurrentDirectory, Path.Combine("assets", Path.Combine("pet", "cat")))
+            };
+            foreach (string d in c)
+            {
+                try { if (File.Exists(Path.Combine(d, "idle_1.png"))) return d; } catch { }
+            }
+            return null;
+        }
+
+        private static int _available = -1;
+        public static bool IsAvailable
+        {
+            get
+            {
+                if (_available < 0) _available = FindDir() != null ? 1 : 0;
+                return _available == 1;
+            }
+        }
+
+        private static volatile bool _preloadStarted;
+
+        /// <summary>Loads the pictures on a background thread, so panels and "+ Cat" do not have to wait.</summary>
+        public static void PreloadAsync()
+        {
+            if (_preloadStarted) return;
+            _preloadStarted = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { try { Get(); } catch { } });
+        }
+
+        /// <summary>The pictures if they are loaded already, otherwise null (never waits).</summary>
+        public static CatSprites TryGetLoaded()
+        {
+            if (!System.Threading.Monitor.TryEnter(_lock)) return null;
+            try { return _tried ? _cache : null; }
+            finally { System.Threading.Monitor.Exit(_lock); }
+        }
+
+        public static CatSprites Get()
+        {
+            lock (_lock)
+            {
+                if (_tried) return _cache;
+                _tried = true;
+                try { _cache = Load(FindDir()); } catch { _cache = null; }
+                return _cache;
+            }
+        }
+
+        private static int[] Pixels(Bitmap src, out int w, out int h)
+        {
+            w = src.Width; h = src.Height;
+            int[] px = new int[w * h];
+            using (Bitmap b = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(b)) g.DrawImage(src, 0, 0, w, h);
+                BitmapData d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(d.Scan0, px, 0, px.Length);
+                b.UnlockBits(d);
+            }
+            return px;
+        }
+
+        /// <summary>Opaque area of a picture; light colourless pixels at the very bottom (a drawn shadow) are not counted.</summary>
+        private static Rectangle BodyOf(int[] px, int w, int h)
+        {
+            int l = w, t = h, r = -1, b = -1;
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    if (((px[y * w + x] >> 24) & 255) < 40) continue;
+                    if (x < l) l = x;
+                    if (x > r) r = x;
+                    if (y < t) t = y;
+                    if (y > b) b = y;
+                }
+            }
+            if (r < 0) return new Rectangle(0, 0, w, h);
+            return Rectangle.FromLTRB(l, t, r + 1, b + 1);
+        }
+
+        /// <summary>A light grey shadow drawn under the feet looks like a white patch at night: make it dark.</summary>
+        private static void DarkenShadow(int[] px, int w, int h, Rectangle body)
+        {
+            int y0 = Math.Max(0, body.Bottom - (int)(body.Height * 0.08f));
+            for (int y = y0; y < body.Bottom; y++)
+            {
+                for (int x = body.Left; x < body.Right; x++)
+                {
+                    int p = px[y * w + x];
+                    int a = (p >> 24) & 255;
+                    if (a < 8) continue;
+                    int R = (p >> 16) & 255, G = (p >> 8) & 255, B = p & 255;
+                    int mx = Math.Max(R, Math.Max(G, B)), mn = Math.Min(R, Math.Min(G, B));
+                    // A light grey shadow, or a see-through grey one (the fur is solid; the drawn shadow is not)
+                    bool shadow = (mn > 165 && mx - mn < 26) || (a < 246 && mx - mn < 10 && mn > 90);
+                    if (shadow) px[y * w + x] = ((int)(a * 0.3f) << 24) | (12 << 16) | (16 << 8) | 26;
+                }
+            }
+        }
+
+        private static CharacterFrame Build(int[] px, int w, int h, Rectangle region, float s, float anchorX, bool mirror)
+        {
+            using (Bitmap src = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                BitmapData d = src.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(px, 0, d.Scan0, px.Length);
+                src.UnlockBits(d);
+                int pad = 2;
+                int dw = (int)Math.Ceiling(region.Width * s) + pad * 2, dh = (int)Math.Ceiling(region.Height * s) + pad * 2;
+                Bitmap dst = new Bitmap(dw, dh, PixelFormat.Format32bppPArgb);
+                using (Graphics g = Graphics.FromImage(dst))
+                {
+                    g.Clear(Color.Transparent);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    if (mirror) { g.TranslateTransform(dw, 0f); g.ScaleTransform(-1f, 1f); }
+                    g.DrawImage(src, new RectangleF(pad, pad, region.Width * s, region.Height * s), region, GraphicsUnit.Pixel);
+                }
+                CharacterFrame f = new CharacterFrame();
+                f.Image = dst;
+                float ax = pad + (anchorX - region.Left) * s;
+                f.OffsetX = mirror ? dw - ax : ax;
+                f.OffsetY = pad + region.Height * s;
+                return f;
+            }
+        }
+
+        private static CatSprites Load(string dir)
+        {
+            if (dir == null) return null;
+            CatSprites set = new CatSprites();
+
+            // Scale: the sitting idle cat is SitHeight tall; all cut-out poses share it (they come from one sheet)
+            List<int> heights = new List<int>();
+            foreach (string n in new[] { "idle_1", "idle_2", "idle_3" })
+            {
+                string f = Path.Combine(dir, n + ".png");
+                if (!File.Exists(f)) continue;
+                using (Bitmap b = new Bitmap(f))
+                {
+                    int w, h;
+                    int[] px = Pixels(b, out w, out h);
+                    heights.Add(BodyOf(px, w, h).Height);
+                }
+            }
+            if (heights.Count == 0) return null;
+            heights.Sort();
+            float s = SitHeight / Math.Max(1, heights[heights.Count / 2]);
+
+            foreach (KeyValuePair<string, int> kv in Native)
+            {
+                string f = Path.Combine(dir, kv.Key + ".png");
+                if (!File.Exists(f)) continue;
+                using (Bitmap b = new Bitmap(f))
+                {
+                    int w, h;
+                    int[] px = Pixels(b, out w, out h);
+                    Rectangle body = BodyOf(px, w, h);
+                    DarkenShadow(px, w, h, body);
+                    float ax = body.Left + body.Width * 0.5f;
+                    int native = kv.Value;
+                    set.Right[kv.Key] = Build(px, w, h, body, s, ax, native < 0);
+                    set.Left[kv.Key] = Build(px, w, h, body, s, ax, native > 0);
+                }
+            }
+            set.HasHeld = set.Right.ContainsKey("held");
+            if (!set.Right.ContainsKey("idle_1")) return null;
+
+            // Walk: 12 smooth frames on one canvas (facing right), else 6 frames, else the 4 old cut-outs (facing left)
+            set.WalkRight = LoadWalk(dir, "walk_right_", 12, s, false, out set.NewWalk, false);
+            set.WalkLeft = LoadWalk(dir, "walk_right_", 12, s, true, out set.NewWalk, false);
+            if (set.WalkRight == null || set.WalkLeft == null)
+            {
+                set.WalkRight = LoadWalk(dir, "walk_right_", 6, s, false, out set.NewWalk, false);
+                set.WalkLeft = LoadWalk(dir, "walk_right_", 6, s, true, out set.NewWalk, false);
+            }
+            if (set.WalkRight == null || set.WalkLeft == null)
+            {
+                bool dummy;
+                set.WalkRight = LoadWalk(dir, "old_walk_left_", 4, s, true, out dummy, true);
+                set.WalkLeft = LoadWalk(dir, "old_walk_left_", 4, s, false, out dummy, true);
+                set.NewWalk = false;
+                if (set.WalkRight == null) { set.WalkRight = new[] { set.Right["idle_1"] }; set.WalkLeft = new[] { set.Left["idle_1"] }; }
+            }
+
+            foreach (string fx in new[] { "exclaim", "question", "heart", "note", "zzz", "grumpy", "butterfly", "paw" })
+            {
+                string f = Path.Combine(dir, "fx_" + fx + ".png");
+                if (!File.Exists(f)) continue;
+                using (Bitmap b = new Bitmap(f))
+                {
+                    Bitmap p = new Bitmap(b.Width, b.Height, PixelFormat.Format32bppPArgb);
+                    using (Graphics g = Graphics.FromImage(p)) { g.Clear(Color.Transparent); g.DrawImage(b, 0, 0, b.Width, b.Height); }
+                    set.Fx[fx] = p;
+                }
+            }
+            return set;
+        }
+
+        private static CharacterFrame BuildCut(string file, float s, bool mirror)
+        {
+            using (Bitmap b = new Bitmap(file))
+            {
+                int w, h;
+                int[] px = Pixels(b, out w, out h);
+                Rectangle body = BodyOf(px, w, h);
+                DarkenShadow(px, w, h, body);
+                return Build(px, w, h, body, s, body.Left + body.Width * 0.5f, mirror);
+            }
+        }
+
+        /// <summary>
+        /// Walk frames. New frames share one canvas: same scale and anchor for all of them (scaled so the walking
+        /// cat is as tall as the old walk). Old frames are separate cut-outs on the sheet's scale.
+        /// </summary>
+        private static CharacterFrame[] LoadWalk(string dir, string prefix, int count, float sheetScale, bool mirror, out bool found, bool separate)
+        {
+            found = false;
+            for (int i = 1; i <= count; i++) if (!File.Exists(Path.Combine(dir, prefix + i + ".png"))) return null;
+            int[][] pxs = new int[count][];
+            int w = 0, h = 0;
+            Rectangle union = Rectangle.Empty;
+            Rectangle[] bodies = new Rectangle[count];
+            List<int> hs = new List<int>();
+            for (int i = 0; i < count; i++)
+            {
+                using (Bitmap b = new Bitmap(Path.Combine(dir, prefix + (i + 1) + ".png")))
+                {
+                    int bw, bh;
+                    pxs[i] = Pixels(b, out bw, out bh);
+                    bodies[i] = BodyOf(pxs[i], bw, bh);
+                    DarkenShadow(pxs[i], bw, bh, bodies[i]);
+                    if (!separate && i > 0 && (bw != w || bh != h)) return null;   // new frames must share one canvas
+                    w = bw; h = bh;
+                    union = i == 0 ? bodies[i] : Rectangle.Union(union, bodies[i]);
+                    hs.Add(bodies[i].Height);
+                }
+            }
+            hs.Sort();
+            const float WalkHeight = 57f;     // the old walk on the sheet scale is about this tall (tail up)
+            float s = separate ? sheetScale : WalkHeight / Math.Max(1, hs[hs.Count / 2]);
+            CharacterFrame[] frames = new CharacterFrame[count];
+            for (int i = 0; i < count; i++)
+            {
+                if (separate)
+                {
+                    // Cut-outs differ in size: each is anchored at its own centre
+                    frames[i] = BuildCut(Path.Combine(dir, prefix + (i + 1) + ".png"), s, mirror);
+                }
+                else
+                {
+                    // One canvas: the same region and anchor for every frame, so the cat does not jump
+                    frames[i] = Build(pxs[i], w, h, union, s, union.Left + union.Width * 0.5f, mirror);
+                }
+            }
+            found = true;
+            return frames;
+        }
+    }
+
+    /// <summary>A little effect (heart, "!", zzz...) floating up from the cat.</summary>
+    public class CatFx
+    {
+        public string Name;
+        public float X, Y, Vx, Vy, Size, Life, MaxLife, Phase;
+        public bool Flutter;               // butterfly: wobbles around instead of rising
+    }
+
+    /// <summary>
+    /// The desktop cat (one for all monitors). It walks along the taskbar or a window, sits, grooms, stretches
+    /// and naps; clicks get a reaction, the mouse can carry it, a right-click sends it home. It stays through
+    /// every weather. Coordinates are local to one monitor's overlay; the cat moves between monitors while
+    /// it is dragged. Public methods are called while that overlay's interaction lock is held.
+    /// </summary>
+    public class CatManager
+    {
+        public const int MaxCats = 1;
+        private static int _total;            // cats on all monitors
+        private static readonly object _totalLock = new object();
+        public static int TotalCats { get { lock (_totalLock) return _total; } }
+
+        /// <summary>The "+ Cat" buttons in the tool panels call this (set by the primary overlay).</summary>
+        public static Func<bool> RequestAdd;
+
+        public const int StWalk = 0, StSit = 1, StGroom = 2, StStretch = 3, StSleep = 4, StReact = 5, StHeld = 6, StFalling = 7;
+        public const int StStalk = 8, StChase = 9, StNosePerch = 10, StWatchJar = 11, StSeekShelter = 12;
+        public const int StJumpPrep = 13, StJump = 14, StJumpLand = 15;
+
+        private static readonly string[] GroomSeq =
+        {
+            "groom_1", "groom_2", "groom_3", "groom_2", "groom_3",
+            "groom_4", "groom_2", "groom_3", "groom_4", "groom_1"
+        };
+
+        // World references wired by ParticleSystem (optional; all null-checked)
+        public EffectType CurrentEffect = EffectType.Snow;
+        public Func<float, float, float, float, Particle> FindFirefly;
+        public Func<float, float, float, float, Particle> FindFallingPetalOrLeaf;
+        public FireflyJarManager Jars;
+        public RainManager Rain;
+        public SnowplowManager Snowplow;
+        public SnowballManager Snowballs;
+
+        private class Cat
+        {
+            public float X, Y, Vx, Vy, PrevY;
+            public int Facing = 1;
+            public int State = StWalk;
+            public int Timer;
+            public int Frame, FrameTick;
+            public float WalkPhase;            // continuous frame phase locked to horizontal stride distance
+            public string Pose = "idle_1";
+            public float Alpha;
+            public bool Leaving;
+            public IntPtr Window = IntPtr.Zero;
+            public float WinOffsetX;
+            public float GrabOffsetX, GrabOffsetY;
+            public int BlinkTimer = 120;
+            public int AwakeFrames;            // time since the last nap (naps get more likely)
+            public int FxTimer;
+            public float Sway, SwayV;          // swinging while carried
+            public bool Entering = true;       // walking in from the screen edge
+            public bool LookingAtCursor;       // true while looking toward a nearby cursor
+            public int ActionCooldown;         // cooldown between seasonal interactions (chase, swat, jar, etc.)
+            public Particle TargetFly;         // firefly being stalked, chased, or perched near nose
+            public FireflyJar TargetJar;       // glowing jar being approached/watched
+            public float TargetX;              // desired X position (e.g. beside jar or under bus stop)
+            public bool WasUnderShelter;       // true while sheltered under a bus stop roof in rain
+            public float JumpGroundY;          // ground Y where the current jump started (for dynamic shadow)
+            public float JumpLaunchVx, JumpLaunchVy;
+            public string JumpAirPose = "pounce";
+            public IntPtr JumpIgnoreWin = IntPtr.Zero;
+            public float LandSquash;           // 0..1 soft landing cushion
+            public int GroomTick;              // drives rhythmic paw-licking strokes & paw switching
+        }
+
+        private readonly Random _rand = new Random();
+        private Cat _cat;
+        private readonly List<CatFx> _fx = new List<CatFx>();
+        private int _screenW = 1920, _screenH = 1080, _floorY = 1040;
+        private float _tick;
+
+        private bool _down, _dragging;
+        private float _pressX, _pressY, _lastX;
+
+        public bool HasCat { get { return _cat != null; } }
+        public bool IsDragging { get { return _down && _cat != null; } }
+        public int State { get { return _cat != null ? _cat.State : -1; } }
+        public float CatX { get { return _cat != null ? _cat.X : 0f; } }
+        public float CatY { get { return _cat != null ? _cat.Y : 0f; } }
+        public string CurrentPose { get { return _cat != null ? _cat.Pose : null; } }
+        public IList<CatFx> Effects { get { return _fx.AsReadOnly(); } }
+
+        private CatSprites Sprites { get { return CatSprites.Get(); } }
+
+        // ------------------------------------------------------------------
+        // Adding / removing
+        // ------------------------------------------------------------------
+
+        /// <summary>A cat walks in from the nearest screen edge. False if there is one already or the pictures are missing.</summary>
+        public bool AddCat()
+        {
+            if (Sprites == null) return false;
+            lock (_totalLock)
+            {
+                if (_total >= MaxCats) return false;
+                _total++;
+            }
+            Cat c = new Cat();
+            int w = _screenW > 0 ? _screenW : 1920;
+            bool fromLeft = _rand.Next(0, 2) == 0;
+            c.X = fromLeft ? -30f : w + 30f;
+            c.Facing = fromLeft ? 1 : -1;
+            c.Y = _floorY;
+            c.State = StWalk;
+            c.Timer = 240 + _rand.Next(0, 240);
+            c.Alpha = 1f;
+            _cat = c;
+            return true;
+        }
+
+        private void RemoveCat()
+        {
+            if (_cat == null) return;
+            _cat = null;
+            _fx.Clear();
+            _down = _dragging = false;
+            lock (_totalLock) { if (_total > 0) _total--; }
+        }
+
+        private static void ClearTargets(Cat c)
+        {
+            if (c == null) return;
+            c.TargetFly = null;
+            c.TargetJar = null;
+        }
+
+        /// <summary>Right-click: the cat goes home (walks off and fades).</summary>
+        public void SendHome()
+        {
+            if (_cat == null) return;
+            ClearTargets(_cat);
+            if (_cat.State == StHeld || _cat.State == StFalling || _cat.State == StJump) { _cat.State = StFalling; _cat.Vx = 0f; }
+            else { _cat.State = StWalk; _cat.Pose = "walk"; }
+            _cat.Leaving = true;
+            _down = _dragging = false;
+        }
+
+        // ------------------------------------------------------------------
+        // Mouse
+        // ------------------------------------------------------------------
+
+        private CharacterFrame CurrentFrame
+        {
+            get
+            {
+                Cat c = _cat;
+                CatSprites s = Sprites;
+                if (c == null || s == null) return null;
+                bool isWalkingSprite = c.State == StWalk || (c.State == StChase && c.Pose == "walk") || c.State == StSeekShelter || (c.State == StWatchJar && c.Pose == "walk");
+                if (isWalkingSprite)
+                {
+                    CharacterFrame[] arr = c.Facing > 0 ? s.WalkRight : s.WalkLeft;
+                    return arr[Math.Min(c.Frame, arr.Length - 1)];
+                }
+                if (c.State == StHeld || c.State == StFalling) return s.Pose(s.HasHeld ? "held" : "sit_front", c.Facing);
+                return s.Pose(c.Pose, c.Facing);
+            }
+        }
+
+        public bool HitTest(float x, float y)
+        {
+            CharacterFrame f = CurrentFrame;
+            if (f == null || _cat.Leaving) return false;
+            RectangleF r = new RectangleF(_cat.X - f.OffsetX, _cat.Y - f.OffsetY, f.Image.Width, f.Image.Height);
+            r.Inflate(4f, 4f);
+            return r.Contains(x, y);
+        }
+
+        /// <summary>Left button down: true if it is on the cat (a click reacts, a drag carries it).</summary>
+        public bool BeginDrag(float x, float y)
+        {
+            if (!HitTest(x, y)) return false;
+            _down = true;
+            _dragging = false;
+            _pressX = x; _pressY = y; _lastX = x;
+            _cat.GrabOffsetX = x - _cat.X;
+            _cat.GrabOffsetY = y - _cat.Y;
+            return true;
+        }
+
+        public void MoveDrag(float x, float y)
+        {
+            if (!_down || _cat == null) return;
+            if (!_dragging && (Math.Abs(x - _pressX) > 6f || Math.Abs(y - _pressY) > 6f))
+            {
+                _dragging = true;
+                ReleasePerchedFly(_cat);
+                ClearTargets(_cat);
+                _cat.State = StHeld;
+                _cat.Window = IntPtr.Zero;
+                _cat.Entering = false;
+                // Carried by the scruff: hold it just below the cursor
+                CharacterFrame f = CurrentFrame;
+                _cat.GrabOffsetX = 0f;
+                _cat.GrabOffsetY = f != null ? -f.OffsetY + 10f : -40f;
+                AddFx("question", _cat.X + _cat.Facing * 14f, _cat.Y - 66f);
+            }
+            if (_dragging)
+            {
+                float dx = x - _lastX;
+                _lastX = x;
+                _cat.SwayV += -dx * 0.25f;
+                _cat.X = x - _cat.GrabOffsetX;
+                _cat.Y = y - _cat.GrabOffsetY;
+                if (Math.Abs(dx) > 1.5f) _cat.Facing = dx > 0 ? 1 : -1;
+            }
+        }
+
+        public void EndDrag(float x, float y, WindowManager winMgr)
+        {
+            if (!_down || _cat == null) { _down = false; return; }
+            MoveDrag(x, y);
+            if (_dragging)
+            {
+                _cat.State = StFalling;
+                _cat.Vy = 0f;
+                _cat.PrevY = _cat.Y;
+            }
+            else React();
+            _down = _dragging = false;
+        }
+
+        public void CancelDrag()
+        {
+            if (_cat != null && _dragging) { _cat.State = StFalling; _cat.Vy = 0f; _cat.PrevY = _cat.Y; }
+            _down = _dragging = false;
+        }
+
+        /// <summary>Carried onto another monitor: the other monitor's manager takes the cat and the drag.</summary>
+        public bool TransferDragTo(CatManager dst, float dstX, float dstY)
+        {
+            if (dst == null || dst == this || _cat == null || !_dragging || dst._cat != null) return false;
+            Cat c = _cat;
+            _cat = null;
+            _down = _dragging = false;
+            c.X = dstX - c.GrabOffsetX;
+            c.Y = dstY - c.GrabOffsetY;
+            dst._cat = c;
+            dst._down = dst._dragging = true;
+            dst._pressX = dstX; dst._pressY = dstY; dst._lastX = dstX;
+            dst._fx.Clear();
+            _fx.Clear();
+            return true;
+        }
+
+        public bool HasTransferableDrag { get { return _cat != null && _dragging; } }
+
+        /// <summary>A click: a little reaction (asleep: wakes up with a start).</summary>
+        private void React()
+        {
+            Cat c = _cat;
+            if (c == null || c.Leaving) return;
+            ReleasePerchedFly(c);
+            ClearTargets(c);
+            c.Entering = false;
+            int pick = c.State == StSleep ? 0 : _rand.Next(0, 4);
+            c.State = StReact;
+            c.AwakeFrames = 0;
+            float headY = c.Y - 64f;
+            switch (pick)
+            {
+                case 0:
+                    c.Pose = "react_surprised"; c.Timer = 90;
+                    AddFx("exclaim", c.X + 18f, headY);
+                    break;
+                case 1:
+                    c.Pose = "react_happy"; c.Timer = 130;
+                    for (int i = 0; i < 3; i++) AddFx("heart", c.X + (i - 1) * 14f, headY + 6f + i * 4f, i * 14);
+                    break;
+                case 2:
+                    c.Pose = "react_paw"; c.Timer = 150;
+                    {
+                        CatFx b = AddFx("butterfly", c.X + c.Facing * 22f, c.Y - 70f);
+                        if (b != null) { b.Flutter = true; b.MaxLife = b.Life = 150f; }
+                    }
+                    break;
+                default:
+                    c.Pose = "react_roll"; c.Timer = 140;
+                    AddFx("note", c.X, headY + 20f);
+                    break;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Behaviour
+        // ------------------------------------------------------------------
+
+        private CatFx AddFx(string name, float x, float y, int delay = 0)
+        {
+            CatSprites s = Sprites;
+            if (s == null || !s.Fx.ContainsKey(name)) return null;
+            CatFx f = new CatFx();
+            f.Name = name;
+            f.X = x; f.Y = y;
+            f.Vx = (float)(_rand.NextDouble() - 0.5) * 0.3f;
+            f.Vy = -0.45f;
+            f.Size = name == "zzz" ? 20f : (name == "butterfly" ? 16f : 15f);
+            f.MaxLife = f.Life = 70f + delay;
+            f.Phase = -delay;
+            _fx.Add(f);
+            return f;
+        }
+
+        private void StartWalk(Cat c, bool turn)
+        {
+            c.State = StWalk;
+            c.Timer = 240 + _rand.Next(0, 360);      // 4-10 s
+            c.FrameTick = 0;
+            c.WalkPhase = c.Frame;
+            if (turn) c.Facing = -c.Facing;
+        }
+
+        private void StartGroom(Cat c)
+        {
+            CatSprites s = Sprites;
+            c.State = StGroom;
+            c.Pose = (s != null && s.Has("groom_1")) ? "groom_1" : "groom";
+            c.GroomTick = 0;
+            c.Timer = 220 + _rand.Next(0, 160);      // 3.6-6.3 s paw-licking & face-washing
+        }
+
+        private void StartJump(Cat c, float vx, float vy, string airPose, int prepTicks, IntPtr ignoreWin)
+        {
+            CatSprites s = Sprites;
+            bool hasJumpSet = s != null && s.Has("jump_1") && s.Has("jump_2") && s.Has("jump_3");
+            c.JumpGroundY = c.Y;
+            c.JumpLaunchVx = vx;
+            c.JumpLaunchVy = vy;
+            c.JumpAirPose = !string.IsNullOrEmpty(airPose) ? airPose : (hasJumpSet ? "jump_3" : "pounce");
+            c.JumpIgnoreWin = ignoreWin;
+            if (Math.Abs(vx) > 0.2f) c.Facing = vx >= 0f ? 1 : -1;
+
+            if (prepTicks <= 0)
+            {
+                c.State = StJump;
+                c.Window = IntPtr.Zero;
+                c.Vx = vx;
+                c.Vy = vy;
+                c.PrevY = c.Y;
+                c.Pose = (hasJumpSet && c.JumpAirPose == "jump_3") ? "jump_2" : c.JumpAirPose;
+                c.Timer = 90;
+            }
+            else
+            {
+                c.State = StJumpPrep;
+                c.Pose = hasJumpSet ? "jump_1" : "pounce";
+                c.Timer = prepTicks;
+            }
+        }
+
+        private bool TryPlanJump(Cat c, WindowManager winMgr, float minX, float maxX)
+        {
+            const float G = 0.55f;
+
+            // 1. Jump UP onto a reachable floating window above the cat
+            if (winMgr != null)
+            {
+                List<WindowInfo> wins = winMgr.ActiveWindows;
+                for (int i = 0; i < wins.Count; i++)
+                {
+                    WindowInfo w = wins[i];
+                    if (w.Handle == c.Window) continue;
+                    Rectangle wb = w.Bounds;
+                    if (wb.Width < 110) continue;
+                    float dh = c.Y - wb.Top;
+                    if (dh < 42f || dh > 185f) continue;
+
+                    float landMin = wb.Left + 36f;
+                    float landMax = wb.Right - 36f;
+                    if (landMin > landMax) continue;
+                    float landX = Math.Max(landMin, Math.Min(landMax, c.X));
+                    if (Math.Abs(landX - c.X) > 175f) continue;
+
+                    float apexClear = 26f;
+                    float vy = -(float)Math.Sqrt(2f * G * (dh + apexClear));
+                    float tUp = -vy / G;
+                    float tDown = (float)Math.Sqrt(2f * apexClear / G);
+                    float vx = (landX - c.X) / Math.Max(14f, tUp + tDown);
+                    StartJump(c, vx, vy, null, 16, c.Window);
+                    return true;
+                }
+            }
+
+            // 2. If perched on a floating window, occasionally hop playfully down to the taskbar
+            if (c.Window != IntPtr.Zero && _rand.Next(0, 2) == 0)
+            {
+                int dir = (c.X < _screenW * 0.5f) ? 1 : -1;
+                StartJump(c, dir * 2.5f, -6.2f, null, 15, c.Window);
+                return true;
+            }
+
+            // 3. Playful forward pounce-hop along the taskbar or current window
+            int hopDir = c.Facing;
+            if (hopDir > 0 && maxX - c.X < 95f) hopDir = -1;
+            else if (hopDir < 0 && c.X - minX < 95f) hopDir = 1;
+            if ((hopDir > 0 && maxX - c.X >= 70f) || (hopDir < 0 && c.X - minX >= 70f))
+            {
+                float vx = hopDir * (2.2f + (float)_rand.NextDouble() * 1.1f);
+                float vy = -(8.2f + (float)_rand.NextDouble() * 2.0f);
+                StartJump(c, vx, vy, null, 15, IntPtr.Zero);
+                return true;
+            }
+
+            return false;
+        }
+
+        private void ChooseNext(Cat c, WindowManager winMgr, float minX, float maxX)
+        {
+            int r = _rand.Next(0, 100);
+            int sleepChance = c.AwakeFrames > 60 * 90 ? 40 : (CurrentEffect == EffectType.Rain ? 26 : 14);
+            if (r < sleepChance)
+            {
+                c.State = StSleep;
+                string[] poses = { "sleep_curl", "sleep_side", "sleep_stretch" };
+                c.Pose = poses[_rand.Next(0, poses.Length)];
+                c.Timer = 60 * (15 + _rand.Next(0, 26));               // 15-40 s
+                c.FxTimer = 60;
+            }
+            else if (r < sleepChance + 24)
+            {
+                c.State = StSit;
+                int v = _rand.Next(0, 100);
+                c.Pose = v < 55 ? "idle_1" : (v < 70 ? "sit_look_side" : (v < 82 ? "sit_tilt" : (v < 92 ? "sit_look_back" : "back")));
+                c.Timer = 260 + _rand.Next(0, 260);                     // 4-9 s
+            }
+            else if (r < sleepChance + 46)
+            {
+                StartGroom(c);
+            }
+            else if (r < sleepChance + 60 && !(CurrentEffect == EffectType.Rain && c.WasUnderShelter))
+            {
+                if (!TryPlanJump(c, winMgr, minX, maxX)) StartWalk(c, _rand.Next(0, 2) == 0);
+            }
+            else if (r < sleepChance + 69)
+            {
+                c.State = StStretch; c.Pose = "stretch"; c.Timer = 100;
+            }
+            else StartWalk(c, _rand.Next(0, 2) == 0);
+        }
+
+        private void AdvanceWalk(Cat c, CatSprites s, float speed)
+        {
+            c.X += c.Facing * speed;
+            if (c.Window != IntPtr.Zero) c.WinOffsetX += c.Facing * speed;
+            int frameCount = c.Facing > 0 ? s.WalkRight.Length : s.WalkLeft.Length;
+            float pxPerFrame = frameCount >= 12 ? 2.82f : (s.NewWalk ? 5.8f : 8.5f);
+            c.WalkPhase = (c.WalkPhase + speed / pxPerFrame) % Math.Max(1, frameCount);
+            c.Frame = (int)c.WalkPhase % Math.Max(1, frameCount);
+        }
+
+        private void ReleasePerchedFly(Cat c)
+        {
+            if (c != null && c.TargetFly != null)
+            {
+                Particle fly = c.TargetFly;
+                c.TargetFly = null;
+                FireflyRenderer.Startle(fly, c.X, c.Y - 24f);
+                fly.Heading = (float)(-Math.PI * 0.5 + (_rand.NextDouble() - 0.5) * 0.8);
+                fly.Boost = 2.4f;
+            }
+        }
+
+        private void UpdateLookAtCursor(Cat c, int mouseX, int mouseY)
+        {
+            if (c == null || c.Leaving || c.Entering) return;
+            if (c.State == StHeld || c.State == StFalling || c.State == StSleep || c.State == StReact || c.State == StJumpPrep || c.State == StJump || c.State == StJumpLand)
+            {
+                c.LookingAtCursor = false;
+                return;
+            }
+
+            if (mouseX < -1000 || mouseY < -1000)
+            {
+                c.LookingAtCursor = false;
+                return;
+            }
+
+            float dx = mouseX - c.X;
+            float dy = mouseY - (c.Y - 30f);
+            float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+            float radius = c.LookingAtCursor ? 175f : 135f;
+
+            if (dist < radius && Math.Abs(dy) < 140f)
+            {
+                if (c.State == StNosePerch) ReleasePerchedFly(c);
+                if (c.State == StWalk || c.State == StGroom || c.State == StStalk || c.State == StChase || c.State == StWatchJar || c.State == StSeekShelter || c.State == StNosePerch)
+                {
+                    ClearTargets(c);
+                    c.State = StSit;
+                    c.Timer = 90 + _rand.Next(0, 60);
+                }
+
+                if (c.State == StSit)
+                {
+                    c.LookingAtCursor = true;
+                    if (dx > 22f)
+                    {
+                        c.Facing = 1;
+                        c.Pose = "sit_look_side";
+                    }
+                    else if (dx < -22f)
+                    {
+                        c.Facing = -1;
+                        c.Pose = "sit_look_side";
+                    }
+                    else
+                    {
+                        c.Pose = "idle_1";
+                    }
+                    if (c.Timer < 45) c.Timer = 45;
+                }
+            }
+            else if (c.LookingAtCursor)
+            {
+                c.LookingAtCursor = false;
+                if (c.State == StSit) c.Pose = "idle_1";
+            }
+        }
+
+        private void UpdateSeasonalTriggers(Cat c, CatSprites s, float minX, float maxX)
+        {
+            if (c == null || c.Leaving || c.Entering || c.LookingAtCursor || c.State == StJumpPrep || c.State == StJump || c.State == StJumpLand) return;
+            if (c.ActionCooldown > 0) c.ActionCooldown--;
+
+            // Rain shelter check runs EVEN while sleeping/grooming so moving a bus stop immediately wakes the cat
+            if (CurrentEffect == EffectType.Rain && Rain != null)
+            {
+                IList<BusStop> stops = Rain.BusStops;
+                BusStopSprite bsp = BusStopSprite.Get();
+                bool underAnyRoof = false;
+                BusStop nearestStanding = null;
+                float bestD = float.MaxValue;
+
+                if (stops != null && stops.Count > 0 && bsp != null)
+                {
+                    for (int i = 0; i < stops.Count; i++)
+                    {
+                        BusStop st = stops[i];
+                        if (st.Falling || st.Grabbed || st.Window != c.Window) continue;
+                        float leftRoof = st.X + bsp.RoofLeft + 18f;
+                        float rightRoof = st.X + bsp.RoofRight - 18f;
+                        if (c.X >= leftRoof && c.X <= rightRoof)
+                        {
+                            underAnyRoof = true;
+                        }
+                        float d = Math.Abs(st.X - c.X);
+                        if (d < bestD) { bestD = d; nearestStanding = st; }
+                    }
+                }
+
+                if (underAnyRoof)
+                {
+                    c.WasUnderShelter = true;
+                }
+                else
+                {
+                    // Roof was just picked up / moved away from a sleeping cat -> wake up immediately!
+                    if (c.WasUnderShelter && c.State == StSleep)
+                    {
+                        c.WasUnderShelter = false;
+                        c.AwakeFrames = 0;
+                        c.State = StSit;
+                        c.Pose = "react_surprised";
+                        c.Timer = 45;
+                        c.ActionCooldown = 0;
+                    }
+
+                    // Standing bus stop available on this surface -> wake/leave current idle and walk under its roof!
+                    if (nearestStanding != null &&
+                        (c.State == StWalk || c.State == StSit || c.State == StGroom || c.State == StStretch || c.State == StSleep))
+                    {
+                        c.WasUnderShelter = false;
+                        c.AwakeFrames = 0;
+                        float shelterX = Math.Max(minX, Math.Min(maxX, nearestStanding.X + (float)(_rand.NextDouble() * 36.0 - 18.0)));
+                        c.State = StSeekShelter;
+                        c.TargetX = shelterX;
+                        c.Facing = shelterX >= c.X ? 1 : -1;
+                        c.Pose = "walk";
+                        c.Timer = Math.Max(260, (int)(Math.Abs(shelterX - c.X) / 1.35f) + 90);
+                        c.ActionCooldown = 60;
+                        return;
+                    }
+                }
+            }
+            else
+            {
+                c.WasUnderShelter = false;
+            }
+
+            // Snowplow passing close on taskbar: look at it and step aside if in its path
+            if (CurrentEffect == EffectType.Snow && Snowplow != null && Snowplow.IsActive && c.Window == IntPtr.Zero &&
+                (c.State == StWalk || c.State == StSit || c.State == StGroom))
+            {
+                float pdx = Snowplow.X - c.X;
+                if (Math.Abs(pdx) < 145f)
+                {
+                    bool headingTowardCat = (Snowplow.Direction > 0 && pdx < 0f) || (Snowplow.Direction < 0 && pdx > 0f);
+                    if (headingTowardCat && Math.Abs(pdx) < 105f)
+                    {
+                        // Step briskly out of the snowplow's blade path if there is room
+                        float safeDir = Snowplow.Direction > 0 ? 1f : -1f;
+                        float fleeX = Math.Max(minX, Math.Min(maxX, c.X + safeDir * 115f));
+                        if (Math.Abs(fleeX - c.X) > 25f)
+                        {
+                            c.State = StSeekShelter;
+                            c.TargetX = fleeX;
+                            c.Facing = fleeX >= c.X ? 1 : -1;
+                            c.Pose = "walk";
+                            c.Timer = 90;
+                            c.ActionCooldown = 140;
+                            return;
+                        }
+                    }
+                    else if (c.State == StSit)
+                    {
+                        c.Facing = pdx >= 0f ? 1 : -1;
+                        c.Pose = "sit_look_side";
+                    }
+                }
+            }
+
+            if (c.ActionCooldown > 0) return;
+            if (c.State != StWalk && c.State != StSit) return;
+
+            if (CurrentEffect == EffectType.Fireflies)
+            {
+                // 1. Firefly hovering down near the cat's nose while sitting
+                if (c.State == StSit && FindFirefly != null && _rand.Next(0, 100) < 3)
+                {
+                    Particle nearFly = FindFirefly(c.X, c.Y - 58f, 110f, 80f);
+                    if (nearFly != null)
+                    {
+                        c.State = StNosePerch;
+                        c.TargetFly = nearFly;
+                        c.Facing = nearFly.X >= c.X ? 1 : -1;
+                        c.Pose = s.Has("sit_tilt") ? "sit_tilt" : "sit_look_side";
+                        c.Timer = 150 + _rand.Next(0, 90);
+                        FireflyRenderer.Answer(nearFly, 0);
+                        return;
+                    }
+                }
+
+                // 2. Glowing firefly jar on the same ground surface: walk over & watch it
+                if (Jars != null && Jars.JarCount > 0 && _rand.Next(0, 100) < 2)
+                {
+                    FireflyJar bestJar = null;
+                    float bestD = 340f;
+                    IList<FireflyJar> jars = Jars.Jars;
+                    for (int i = 0; i < jars.Count; i++)
+                    {
+                        FireflyJar j = jars[i];
+                        if (j.Falling || j.Grabbed || j.Carried || j.Flies.Count == 0 || j.Window != c.Window) continue;
+                        float d = Math.Abs(j.X - c.X);
+                        if (d < bestD) { bestD = d; bestJar = j; }
+                    }
+                    if (bestJar != null)
+                    {
+                        float side = (c.X <= bestJar.X) ? -44f : 44f;
+                        float standX = Math.Max(minX, Math.Min(maxX, bestJar.X + side));
+                        c.State = StWatchJar;
+                        c.TargetJar = bestJar;
+                        c.TargetX = standX;
+                        c.Pose = Math.Abs(standX - c.X) > 10f ? "walk" : "sit_look_side";
+                        c.Facing = (c.Pose == "walk") ? (standX >= c.X ? 1 : -1) : (bestJar.X >= c.X ? 1 : -1);
+                        c.Timer = 260 + _rand.Next(0, 180);
+                        return;
+                    }
+                }
+
+                // 3. Stalk & chase a low-flying firefly!
+                if (FindFirefly != null && _rand.Next(0, 100) < 4)
+                {
+                    Particle fly = FindFirefly(c.X, c.Y - 78f, 240f, 115f);
+                    if (fly != null && fly.X >= minX && fly.X <= maxX)
+                    {
+                        c.State = StStalk;
+                        c.TargetFly = fly;
+                        c.Facing = fly.X >= c.X ? 1 : -1;
+                        c.Pose = "sit_look_side";
+                        c.Timer = 46 + _rand.Next(0, 26);
+                        return;
+                    }
+                }
+            }
+            else if (CurrentEffect == EffectType.Snow && Snowballs != null)
+            {
+                // Playfully swat a rolling/falling snowball passing close by
+                List<Snowball> balls = Snowballs.Snowballs;
+                for (int i = 0; i < balls.Count; i++)
+                {
+                    Snowball b = balls[i];
+                    if (b.IsGrabbed || b.IsMelting || b.IsSnowman) continue;
+                    float bdx = b.X - c.X;
+                    float bdy = b.Y - (c.Y - 24f);
+                    float spd = (float)Math.Sqrt(b.Vx * b.Vx + b.Vy * b.Vy);
+                    if (Math.Abs(bdx) < 68f && Math.Abs(bdy) < 46f && spd > 1.2f)
+                    {
+                        c.Facing = bdx >= 0f ? 1 : -1;
+                        c.State = StReact;
+                        c.Pose = "react_paw";
+                        c.Timer = 42;
+                        c.ActionCooldown = 190;
+                        b.Vx += c.Facing * 2.4f;
+                        return;
+                    }
+                }
+            }
+            else if ((CurrentEffect == EffectType.Sakura || CurrentEffect == EffectType.AutumnLeaves) && FindFallingPetalOrLeaf != null)
+            {
+                // Playfully bat a falling sakura petal or autumn leaf right near the cat's nose
+                Particle leaf = FindFallingPetalOrLeaf(c.X, c.Y - 46f, 46f, 30f);
+                if (leaf != null)
+                {
+                    c.Facing = leaf.X >= c.X ? 1 : -1;
+                    c.State = StReact;
+                    c.Pose = "react_paw";
+                    c.Timer = 42;
+                    c.ActionCooldown = 210 + _rand.Next(0, 160);
+                    leaf.Vx = c.Facing * 3.0f;
+                    leaf.Vy = -1.4f;
+                    return;
+                }
+            }
+        }
+
+        public void Update(WindowManager winMgr, int screenW, int screenH, int floorY, int mouseX = -9999, int mouseY = -9999)
+        {
+            _screenW = screenW; _screenH = screenH; _floorY = floorY;
+            _tick += 1f;
+            UpdateFx();
+            Cat c = _cat;
+            if (c == null) return;
+            CatSprites s = Sprites;
+            if (s == null) return;
+
+            if (c.Leaving)
+            {
+                c.Alpha -= 0.02f;
+                if (c.Alpha <= 0f) { RemoveCat(); return; }
+            }
+            c.AwakeFrames++;
+
+            if (c.State == StHeld)
+            {
+                // Swing a little while carried
+                c.SwayV += -c.Sway * 0.08f;
+                c.SwayV *= 0.9f;
+                c.Sway = Math.Max(-18f, Math.Min(18f, c.Sway + c.SwayV));
+                return;
+            }
+            c.Sway *= 0.85f;
+            if (c.LandSquash > 0.005f) c.LandSquash *= 0.80f;
+            else c.LandSquash = 0f;
+
+            if (c.State == StJump)
+            {
+                c.PrevY = c.Y;
+                c.Vy = Math.Min(15f, c.Vy + 0.55f);
+                c.X = Math.Max(28f, Math.Min(screenW - 28f, c.X + c.Vx));
+                c.Y += c.Vy;
+
+                // Switch jump_2 (launch) -> jump_3 (mid-air glide) smoothly as the cat rises toward apex
+                if (c.Pose == "jump_2" && c.Vy >= -3.2f && s.Has("jump_3"))
+                {
+                    c.Pose = "jump_3";
+                }
+
+                // Mid-air firefly swat (keep jump_2 / jump_3 leaping pose in the air!)
+                if (c.TargetFly != null && !c.TargetFly.IsFadingOut)
+                {
+                    if (Math.Abs(c.TargetFly.X - c.X) < 52f && Math.Abs(c.TargetFly.Y - (c.Y - 30f)) < 58f)
+                    {
+                        FireflyRenderer.Startle(c.TargetFly, c.X, c.Y - 26f);
+                        c.TargetFly.Heading = (float)(-Math.PI * 0.5 + (_rand.NextDouble() - 0.5) * 0.9);
+                        c.TargetFly.Boost = 4.2f;
+                        c.TargetFly = null;
+                    }
+                }
+
+                // Only land while descending
+                if (c.Vy > 0f)
+                {
+                    IntPtr hit;
+                    int top;
+                    float offX;
+                    bool landed = false;
+                    if (winMgr != null && winMgr.CheckLedgeCollision(c.X, c.Y, c.PrevY, out hit, out top, out offX) &&
+                        c.PrevY <= top && hit != c.JumpIgnoreWin)
+                    {
+                        c.Window = hit; c.WinOffsetX = offX; c.Y = top; landed = true;
+                    }
+                    else if (c.Y >= _floorY)
+                    {
+                        c.Y = _floorY; c.Window = IntPtr.Zero; landed = true;
+                    }
+
+                    if (landed)
+                    {
+                        c.Vx = 0f;
+                        c.Vy = 0f;
+                        c.JumpIgnoreWin = IntPtr.Zero;
+                        c.LandSquash = 1.0f;
+                        ClearTargets(c);
+                        if (s.Has("jump_4"))
+                        {
+                            c.State = StJumpLand;
+                            c.Pose = "jump_4";
+                            c.Timer = 16;
+                        }
+                        else if (_rand.Next(0, 100) < 35) StartGroom(c);
+                        else { c.State = StSit; c.Pose = "idle_1"; c.Timer = 110 + _rand.Next(0, 120); }
+                    }
+                }
+                return;
+            }
+
+            if (c.State == StFalling)
+            {
+                c.PrevY = c.Y;
+                c.Vy = Math.Min(16f, c.Vy + 0.8f);
+                c.Y += c.Vy;
+                IntPtr hit;
+                int top;
+                float offX;
+                bool landed = false;
+                if (winMgr != null && winMgr.CheckLedgeCollision(c.X, c.Y, c.PrevY, out hit, out top, out offX) && c.PrevY <= top)
+                {
+                    c.Window = hit; c.WinOffsetX = offX; c.Y = top; landed = true;
+                }
+                else if (c.Y >= _floorY) { c.Y = _floorY; c.Window = IntPtr.Zero; landed = true; }
+                if (landed)
+                {
+                    c.Vy = 0f;
+                    c.LandSquash = 1.0f;
+                    c.State = StSit; c.Pose = "sit_front"; c.Timer = 120 + _rand.Next(0, 90);
+                    if (!c.Leaving) AddFx("question", c.X + 16f, c.Y - 66f);
+                }
+                return;
+            }
+
+            // Ground: the taskbar, or the top of the window it is on
+            float minX = 40f, maxX = screenW - 40f;
+            if (c.Window != IntPtr.Zero)
+            {
+                Rectangle wb;
+                bool moved;
+                if (winMgr != null && winMgr.TryGetWindowCurrentBounds(c.Window, out wb, out moved))
+                {
+                    c.X = wb.Left + c.WinOffsetX;
+                    c.Y = wb.Top;
+                    minX = wb.Left + 30f;
+                    maxX = wb.Right - 30f;
+                }
+                else
+                {
+                    c.Window = IntPtr.Zero;                  // window closed or minimised: falls
+                    c.State = StFalling; c.PrevY = c.Y; c.Vy = 0f;
+                    return;
+                }
+            }
+            else c.Y = _floorY;
+
+            UpdateLookAtCursor(c, mouseX, mouseY);
+            UpdateSeasonalTriggers(c, s, minX, maxX);
+
+            c.Timer--;
+            switch (c.State)
+            {
+                case StWalk:
+                {
+                    float speed = c.Leaving ? 1.6f : 0.85f;
+                    AdvanceWalk(c, s, speed);
+                    if (c.Leaving) return;
+                    if (c.Entering)
+                    {
+                        if (c.X > 60f && c.X < screenW - 60f) c.Entering = false;
+                        return;
+                    }
+                    if ((c.X < minX && c.Facing < 0) || (c.X > maxX && c.Facing > 0)) c.Facing = -c.Facing;
+                    if (c.Timer <= 0) ChooseNext(c, winMgr, minX, maxX);
+                    break;
+                }
+                case StSit:
+                    // Blink now and then
+                    if (c.Pose == "idle_1" || c.Pose == "idle_blink")
+                    {
+                        if (--c.BlinkTimer <= 0)
+                        {
+                            if (c.Pose == "idle_1") { c.Pose = "idle_blink"; c.BlinkTimer = 9; }
+                            else { c.Pose = "idle_1"; c.BlinkTimer = 120 + _rand.Next(0, 180); }
+                        }
+                    }
+                    if (c.Timer <= 0) ChooseNext(c, winMgr, minX, maxX);
+                    break;
+                case StGroom:
+                    c.GroomTick++;
+                    if (s.Has("groom_1") && s.Has("groom_2") && s.Has("groom_3") && s.Has("groom_4"))
+                    {
+                        const int StepTicks = 14;
+                        int step = (c.GroomTick / StepTicks) % GroomSeq.Length;
+                        c.Pose = GroomSeq[step];
+                        if (c.GroomTick % (StepTicks * GroomSeq.Length) == 0 && _rand.Next(0, 100) < 55)
+                        {
+                            c.Facing = -c.Facing; // switch to washing the other paw & cheek
+                        }
+                    }
+                    else
+                    {
+                        int phase = c.GroomTick % 96;
+                        if (phase < 72) c.Pose = "groom";
+                        else if (phase == 72) c.Pose = s.Has("sit_tilt") ? "sit_tilt" : "idle_1";
+                        else if (phase == 95 && _rand.Next(0, 100) < 55) c.Facing = -c.Facing;
+                    }
+                    if (c.Timer <= 0) { c.State = StSit; c.Pose = "idle_1"; c.Timer = 120 + _rand.Next(0, 120); }
+                    break;
+                case StJumpPrep:
+                    if (c.Timer <= 0)
+                    {
+                        c.State = StJump;
+                        c.Window = IntPtr.Zero;
+                        c.Vx = c.JumpLaunchVx;
+                        c.Vy = c.JumpLaunchVy;
+                        c.PrevY = c.Y;
+                        c.Pose = (s.Has("jump_2") && c.JumpAirPose == "jump_3") ? "jump_2" : c.JumpAirPose;
+                        c.Timer = 90;
+                    }
+                    break;
+                case StJumpLand:
+                    if (c.Timer <= 0)
+                    {
+                        if (_rand.Next(0, 100) < 35) StartGroom(c);
+                        else { c.State = StSit; c.Pose = "idle_1"; c.Timer = 110 + _rand.Next(0, 120); }
+                    }
+                    break;
+                case StStretch:
+                    if (c.Timer <= 0) StartWalk(c, false);
+                    break;
+                case StSleep:
+                    if (--c.FxTimer <= 0)
+                    {
+                        CharacterFrame f = CurrentFrame;
+                        float headX = c.X - c.Facing * (f != null ? f.Image.Width * 0.3f : 20f);   // the head is at the front
+                        AddFx("zzz", headX, c.Y - (f != null ? f.OffsetY : 40f) - 4f);
+                        c.FxTimer = 150;
+                    }
+                    if (c.Timer <= 0)
+                    {
+                        c.AwakeFrames = 0;
+                        c.State = StStretch; c.Pose = "stretch"; c.Timer = 110;   // wakes up with a stretch
+                    }
+                    break;
+                case StReact:
+                    if (c.Timer <= 0) { c.State = StSit; c.Pose = "idle_1"; c.Timer = 150 + _rand.Next(0, 120); }
+                    break;
+                case StStalk:
+                {
+                    Particle fly = c.TargetFly;
+                    if (CurrentEffect != EffectType.Fireflies || fly == null || fly.IsFadingOut || fly.Y < c.Y - 220f)
+                    {
+                        ClearTargets(c);
+                        c.State = StSit; c.Pose = "idle_1"; c.Timer = 90; c.ActionCooldown = 140;
+                        break;
+                    }
+                    if (Math.Abs(fly.X - c.X) > 6f) c.Facing = fly.X >= c.X ? 1 : -1;
+                    if (c.Timer <= 28) c.Pose = s.Has("jump_1") ? "jump_1" : (s.Has("pounce") ? "pounce" : c.Pose);
+                    if (c.Timer <= 0)
+                    {
+                        c.State = StChase;
+                        c.Pose = "walk";
+                        c.WalkPhase = c.Frame;
+                        c.Timer = 180;
+                    }
+                    break;
+                }
+                case StChase:
+                {
+                    Particle fly = c.TargetFly;
+                    if (CurrentEffect != EffectType.Fireflies || fly == null || fly.IsFadingOut || fly.Y < c.Y - 195f || c.Timer <= 0)
+                    {
+                        ClearTargets(c);
+                        c.State = StSit; c.Pose = "idle_1"; c.Timer = 100; c.ActionCooldown = 220;
+                        break;
+                    }
+                    float fdx = fly.X - c.X;
+                    if (Math.Abs(fdx) > 14f) c.Facing = fdx >= 0f ? 1 : -1;
+
+                    float walkEnterDist = (c.Pose == "walk") ? 22f : 32f;
+                    if (Math.Abs(fdx) > walkEnterDist)
+                    {
+                        float nextX = c.X + c.Facing * 1.45f;
+                        if (nextX >= minX && nextX <= maxX)
+                        {
+                            c.Pose = "walk";
+                            AdvanceWalk(c, s, 1.45f);
+                        }
+                        else
+                        {
+                            // Reached edge of taskbar/window while chasing -> give up gently
+                            ClearTargets(c);
+                            c.State = StSit; c.Pose = "sit_look_side"; c.Timer = 90; c.ActionCooldown = 200;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        // Already directly below the firefly -> hold steady crouch waiting to leap
+                        c.Pose = s.Has("jump_1") ? "jump_1" : "sit_look_side";
+                    }
+                    if (Math.Abs(fly.X - c.X) < 76f && fly.Y < c.Y - 36f && fly.Y >= c.Y - 155f)
+                    {
+                        // Leap up using the full jump_1 -> jump_2 -> jump_3 -> jump_4 animation!
+                        float targetHeight = Math.Max(46f, (c.Y - fly.Y) - 10f);
+                        float vy = -(float)Math.Sqrt(2f * 0.55f * targetHeight);
+                        float tApex = Math.Max(8f, -vy / 0.55f);
+                        float vx = Math.Max(-3.4f, Math.Min(3.4f, (fly.X - c.X) / tApex));
+                        c.ActionCooldown = 260 + _rand.Next(0, 220);
+                        StartJump(c, vx, vy, null, 8, IntPtr.Zero);
+                    }
+                    else if (Math.Abs(fly.X - c.X) < 36f && fly.Y >= c.Y - 125f)
+                    {
+                        // Swat upward! The firefly flashes brightly and darts upward away
+                        FireflyRenderer.Startle(fly, c.X, c.Y - 30f);
+                        fly.Heading = (float)(-Math.PI * 0.5 + (_rand.NextDouble() - 0.5) * 0.9);
+                        fly.Boost = 4.2f;
+                        ClearTargets(c);
+                        c.State = StReact;
+                        c.Pose = "react_paw";
+                        c.Timer = 52;
+                        c.ActionCooldown = 260 + _rand.Next(0, 220);
+                    }
+                    break;
+                }
+                case StNosePerch:
+                {
+                    Particle fly = c.TargetFly;
+                    if (CurrentEffect != EffectType.Fireflies || fly == null || fly.IsFadingOut || c.Timer <= 0)
+                    {
+                        ReleasePerchedFly(c);
+                        c.State = StSit; c.Pose = "idle_1"; c.Timer = 120; c.ActionCooldown = 340 + _rand.Next(0, 200);
+                        break;
+                    }
+                    float noseX = c.X + c.Facing * 10f;
+                    float noseY = c.Y - 38f + (float)Math.Sin(_tick * 0.14f) * 2.5f;
+                    fly.X += (noseX - fly.X) * 0.10f;
+                    fly.Y += (noseY - fly.Y) * 0.10f;
+                    fly.Boost = 0f;
+                    if (fly.Glow < 0.25f && c.Timer % 28 == 0) FireflyRenderer.Answer(fly, 0);
+                    break;
+                }
+                case StWatchJar:
+                {
+                    FireflyJar jar = c.TargetJar;
+                    if (CurrentEffect != EffectType.Fireflies || jar == null || jar.Falling || jar.Grabbed || jar.Carried || jar.Window != c.Window || jar.Flies.Count == 0 || c.Timer <= 0)
+                    {
+                        ClearTargets(c);
+                        c.State = StSit; c.Pose = "idle_1"; c.Timer = 100; c.ActionCooldown = 360 + _rand.Next(0, 180);
+                        break;
+                    }
+                    float jdx = c.TargetX - c.X;
+                    if (c.Pose == "walk")
+                    {
+                        if (Math.Abs(jdx) > 6f)
+                        {
+                            c.Facing = jdx >= 0f ? 1 : -1;
+                            AdvanceWalk(c, s, 0.9f);
+                        }
+                        else
+                        {
+                            c.Facing = jar.X >= c.X ? 1 : -1;
+                            c.Pose = "sit_look_side";
+                        }
+                    }
+                    else
+                    {
+                        c.Facing = jar.X >= c.X ? 1 : -1;
+                    }
+                    break;
+                }
+                case StSeekShelter:
+                {
+                    // If raining and the user moved the bus stop while the cat is walking to it, smoothly retarget!
+                    if (CurrentEffect == EffectType.Rain && Rain != null)
+                    {
+                        IList<BusStop> stops = Rain.BusStops;
+                        if (stops != null && stops.Count > 0)
+                        {
+                            BusStop nearest = null;
+                            float bestD = float.MaxValue;
+                            for (int i = 0; i < stops.Count; i++)
+                            {
+                                BusStop st = stops[i];
+                                if (st.Falling || st.Grabbed || st.Window != c.Window) continue;
+                                float d = Math.Abs(st.X - c.X);
+                                if (d < bestD) { bestD = d; nearest = st; }
+                            }
+                            if (nearest != null && Math.Abs(nearest.X - c.TargetX) > 40f)
+                            {
+                                c.TargetX = Math.Max(minX, Math.Min(maxX, nearest.X));
+                                c.Timer = Math.Max(c.Timer, (int)(Math.Abs(c.TargetX - c.X) / 1.35f) + 90);
+                            }
+                        }
+                    }
+                    float sdx = c.TargetX - c.X;
+                    if (Math.Abs(sdx) <= 6f || c.Timer <= 0)
+                    {
+                        c.State = StSit;
+                        c.Pose = (CurrentEffect == EffectType.Rain) ? "sit_front" : "sit_look_side";
+                        c.Timer = 240 + _rand.Next(0, 180);
+                        break;
+                    }
+                    c.Facing = sdx >= 0f ? 1 : -1;
+                    float seekSpeed = (CurrentEffect == EffectType.Rain) ? 1.35f : 1.25f;
+                    float nx = c.X + c.Facing * seekSpeed;
+                    if (nx >= minX && nx <= maxX) AdvanceWalk(c, s, seekSpeed);
+                    else { c.State = StSit; c.Pose = "idle_1"; c.Timer = 150; }
+                    break;
+                }
+            }
+        }
+
+        private void UpdateFx()
+        {
+            for (int i = _fx.Count - 1; i >= 0; i--)
+            {
+                CatFx f = _fx[i];
+                f.Phase += 1f;
+                if (f.Phase < 0f) continue;                  // waiting to start
+                f.Life -= 1f;
+                if (f.Life <= 0f) { _fx.RemoveAt(i); continue; }
+                if (f.Flutter)
+                {
+                    f.X += (float)Math.Sin(f.Phase * 0.09f) * 0.9f;
+                    f.Y += (float)Math.Cos(f.Phase * 0.13f) * 0.5f - 0.12f;
+                }
+                else
+                {
+                    f.X += f.Vx + (float)Math.Sin(f.Phase * 0.08f) * 0.15f;
+                    f.Y += f.Vy;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Drawing
+        // ------------------------------------------------------------------
+
+        public void Draw(Graphics g)
+        {
+            Cat c = _cat;
+            CharacterFrame f = CurrentFrame;
+            if (c != null && f != null && c.Alpha > 0.01f)
+            {
+                GraphicsState st = g.Save();
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                float a = Math.Max(0f, Math.Min(1f, c.Alpha));
+
+                // Soft shadow on the ground (shrinks & fades dynamically while jumping!)
+                if (c.State != StHeld && c.State != StFalling)
+                {
+                    float shadowY = (c.State == StJump) ? c.JumpGroundY : c.Y;
+                    float airH = (c.State == StJump) ? Math.Max(0f, c.JumpGroundY - c.Y) : 0f;
+                    float heightFactor = Math.Max(0.28f, 1f - airH / 180f);
+                    float sw = f.Image.Width * 0.72f * heightFactor;
+                    int shadowA = (int)(70f * a * heightFactor);
+                    if (shadowA > 4)
+                    {
+                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(shadowA, 8, 10, 18)))
+                        {
+                            g.FillEllipse(sb, c.X - sw / 2f, shadowY - 3f, sw, 6f * heightFactor);
+                        }
+                    }
+                }
+
+                float sx = 1f, sy = 1f;
+                float bodyTilt = 0f;
+                if (c.State == StSleep) sy = 1f + (float)Math.Sin(_tick * 0.05f) * 0.025f;        // breathing
+                else if (c.State == StGroom && (c.Pose == "groom" || c.Pose == "groom_3" || c.Pose == "groom_4"))
+                {
+                    // Gentle rhythmic bob while licking paw / wiping cheek
+                    float lick = (float)Math.Sin((c.GroomTick % 14) * Math.PI * 2.0 / 14.0);
+                    float amp = (c.Pose == "groom") ? 0.042f : 0.016f;
+                    sy = 1f - lick * amp;
+                    sx = 1f + lick * (amp * 0.55f);
+                    bodyTilt = c.Facing * lick * (c.Pose == "groom" ? 4.2f : 1.6f);
+                }
+                else if (c.State == StStalk && (c.Pose == "pounce" || c.Pose == "jump_1")) sx = 1f + (float)Math.Sin(_tick * 0.45f) * 0.018f;  // pre-pounce wiggle
+                else if (c.State == StJumpPrep)
+                {
+                    sx = 1.04f;
+                    sy = 0.94f;
+                }
+                else if (c.State == StJump)
+                {
+                    if (c.Pose == "jump_2")
+                    {
+                        bodyTilt = -3.0f * c.Facing;
+                    }
+                    else if (c.Pose == "jump_3")
+                    {
+                        bodyTilt = Math.Max(-8f, Math.Min(10f, c.Vy * 0.85f)) * c.Facing;
+                    }
+                    else
+                    {
+                        sx = 0.95f;
+                        sy = 1.07f;
+                        bodyTilt = Math.Max(-14f, Math.Min(14f, c.Vy * 1.4f)) * c.Facing;
+                    }
+                }
+
+                if (c.LandSquash > 0.01f)
+                {
+                    sx *= 1f + 0.11f * c.LandSquash;
+                    sy *= 1f - 0.10f * c.LandSquash;
+                }
+
+                g.TranslateTransform(c.X, c.Y);
+                if (c.State == StHeld || c.State == StFalling)
+                {
+                    // Pivot at the scruff
+                    g.TranslateTransform(0f, -f.OffsetY + 10f);
+                    g.RotateTransform(c.Sway);
+                    g.TranslateTransform(0f, f.OffsetY - 10f);
+                }
+                else if (bodyTilt != 0f)
+                {
+                    g.TranslateTransform(0f, -f.OffsetY * 0.45f);
+                    g.RotateTransform(bodyTilt);
+                    g.TranslateTransform(0f, f.OffsetY * 0.45f);
+                }
+                g.ScaleTransform(sx, sy);
+                RectangleF dest = new RectangleF(-f.OffsetX, -f.OffsetY, f.Image.Width, f.Image.Height);
+                if (a >= 0.99f) g.DrawImage(f.Image, dest);
+                else
+                {
+                    using (ImageAttributes ia = new ImageAttributes())
+                    {
+                        ColorMatrix cm = new ColorMatrix();
+                        cm.Matrix33 = a;
+                        ia.SetColorMatrix(cm);
+                        PointF[] destPts = new PointF[]
+                        {
+                            new PointF(dest.Left, dest.Top),
+                            new PointF(dest.Right, dest.Top),
+                            new PointF(dest.Left, dest.Bottom)
+                        };
+                        g.DrawImage(f.Image, destPts, new RectangleF(0f, 0f, f.Image.Width, f.Image.Height), GraphicsUnit.Pixel, ia);
+                    }
+                }
+                g.Restore(st);
+            }
+
+            CatSprites s = Sprites;
+            if (s == null) return;
+            foreach (CatFx fx in _fx)
+            {
+                if (fx.Phase < 0f) continue;
+                Bitmap img;
+                if (!s.Fx.TryGetValue(fx.Name, out img)) continue;
+                float t = fx.Life / fx.MaxLife;
+                float alpha = Math.Min(1f, t * 3f) * Math.Min(1f, fx.Phase / 8f);
+                float size = fx.Size * (0.8f + 0.2f * Math.Min(1f, fx.Phase / 10f));
+                float w = size * img.Width / Math.Max(img.Width, img.Height), h = size * img.Height / Math.Max(img.Width, img.Height);
+                GraphicsState st2 = g.Save();
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                Rectangle dest = new Rectangle((int)(fx.X - w / 2f), (int)(fx.Y - h / 2f), (int)Math.Ceiling(w), (int)Math.Ceiling(h));
+                if (fx.Name == "note" || fx.Name == "grumpy" || fx.Name == "paw")
+                {
+                    // Black icons: a light rim so they show on a dark desktop
+                    using (ImageAttributes rim = new ImageAttributes())
+                    {
+                        ColorMatrix wm = new ColorMatrix(new float[][]
+                        {
+                            new float[] { 0, 0, 0, 0, 0 }, new float[] { 0, 0, 0, 0, 0 }, new float[] { 0, 0, 0, 0, 0 },
+                            new float[] { 0, 0, 0, Math.Max(0f, alpha) * 0.75f, 0 }, new float[] { 0.95f, 0.95f, 0.98f, 0, 1 }
+                        });
+                        rim.SetColorMatrix(wm);
+                        for (int k = 0; k < 8; k++)
+                        {
+                            int ox = (int)Math.Round(Math.Cos(k * Math.PI / 4) * 1.4), oy = (int)Math.Round(Math.Sin(k * Math.PI / 4) * 1.4);
+                            Rectangle r2 = dest; r2.Offset(ox, oy);
+                            g.DrawImage(img, r2, 0, 0, img.Width, img.Height, GraphicsUnit.Pixel, rim);
+                        }
+                    }
+                }
+                using (ImageAttributes ia = new ImageAttributes())
+                {
+                    ColorMatrix cm = new ColorMatrix();
+                    cm.Matrix33 = Math.Max(0f, alpha);
+                    ia.SetColorMatrix(cm);
+                    g.DrawImage(img, dest, 0, 0, img.Width, img.Height, GraphicsUnit.Pixel, ia);
+                }
+                g.Restore(st2);
+            }
+        }
+    }
+}

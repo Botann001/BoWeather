@@ -290,6 +290,170 @@ namespace BoWeather.Particles
             return null;
         }
 
+        /// <summary>Kicks up nearby resting ground leaves along the taskbar or a window (footsteps / wind).</summary>
+        public void KickLeavesAt(float x, float y, IntPtr window, int moveDir, float strength = 1f)
+        {
+            int kicked = 0;
+            int maxKick = strength > 1.2f ? 3 : 2;
+            for (int i = 0; i < _leaves.Count && kicked < maxKick; i++)
+            {
+                GroundLeaf g = _leaves[i];
+                if (g.Flying || g.Fading || g.Window != window) continue;
+                if (Math.Abs(g.X - x) >= 22f || Math.Abs(g.Y - y) >= 24f) continue;
+                int dir = moveDir != 0 ? moveDir : (_rand.Next(0, 2) == 0 ? 1 : -1);
+                float vx = (-dir * (0.9f + (float)_rand.NextDouble() * 1.2f) + (float)(_rand.NextDouble() - 0.5) * 0.8f) * strength;
+                float vy = -(1.3f + (float)_rand.NextDouble() * 1.3f) * strength;
+                LiftLeaf(g, vx, vy);
+                kicked++;
+            }
+        }
+
+        /// <summary>Lifts a couple of top leaves off a resting pile into a gentle flutter.</summary>
+        public void RustlePile(LeafPile p, int count)
+        {
+            if (p == null || !_piles.Contains(p) || p.Count <= 4) return;
+            int n = Math.Min(count, p.Count - 4);
+            for (int k = 0; k < n; k++)
+            {
+                PileLeaf pl = p.TakeTopLeaf();
+                PointF pos = p.LeafPosition(pl);
+                float vx = (float)((_rand.NextDouble() - 0.5) * 2.8);
+                float vy = -(2.0f + (float)_rand.NextDouble() * 1.8f);
+                SpawnFlying(pos.X, pos.Y, vx, vy, pl.ColorIdx, pl.Size, pl.Angle);
+            }
+        }
+
+        /// <summary>Spawns one flying maple leaf (e.g. a leaf fluttering off a character's head).</summary>
+        public void SpawnLooseLeaf(float x, float y, float vx, float vy, int colorIdx, float size = 9.5f)
+        {
+            int ci = Math.Max(0, Math.Min(Palette.Length - 1, colorIdx));
+            SpawnFlying(x, y, vx, vy, ci, size, (float)(_rand.NextDouble() * 360.0));
+        }
+
+        /// <summary>Checks whether enough resting floor leaves lie near x, picking a sweep direction.</summary>
+        public bool TryFindLeafyArea(float x, float radius, out int sweepDir)
+        {
+            sweepDir = 1;
+            int left = 0, right = 0;
+            for (int i = 0; i < _leaves.Count; i++)
+            {
+                GroundLeaf g = _leaves[i];
+                if (g.Flying || g.Fading || g.Window != IntPtr.Zero) continue;
+                float dx = g.X - x;
+                if (Math.Abs(dx) > radius) continue;
+                if (dx >= 0f) right++;
+                else left++;
+            }
+            if (left + right < 6) return false;
+            float bestPileDx = 0f, bestDist = 200f;
+            for (int i = 0; i < _piles.Count; i++)
+            {
+                LeafPile p = _piles[i];
+                if (p.Falling || p.Window != IntPtr.Zero) continue;
+                float d = Math.Abs(p.X - x);
+                if (d < bestDist) { bestDist = d; bestPileDx = p.X - x; }
+            }
+            if (Math.Abs(bestPileDx) > 20f) sweepDir = bestPileDx >= 0f ? 1 : -1;
+            else sweepDir = right >= left ? 1 : -1;
+            return true;
+        }
+
+        /// <summary>Mini broom sweep step: gathers nearby floor leaves into a floor pile ahead of the broom.</summary>
+        public int SweepStep(float broomX, int facing, float minX, float maxX)
+        {
+            if (_fadingAll) return 0;
+            float dir = facing >= 0 ? 1f : -1f;
+            float targetX = Math.Max(minX, Math.Min(maxX, broomX + dir * 22f));
+            LeafPile dst = null;
+            float bestD = 52f;
+            for (int i = 0; i < _piles.Count; i++)
+            {
+                LeafPile p = _piles[i];
+                if (p.Falling || p.Window != IntPtr.Zero || p.Count >= MaxPileLeaves) continue;
+                float d = Math.Abs(p.X - targetX);
+                if (d < bestD) { bestD = d; dst = p; }
+            }
+
+            int gathered = 0;
+            for (int i = _leaves.Count - 1; i >= 0 && gathered < 2; i--)
+            {
+                GroundLeaf g = _leaves[i];
+                if (g.Flying || g.Fading || g.Window != IntPtr.Zero) continue;
+                if (Math.Abs(g.X - broomX) > 36f) continue;
+                if (dst == null)
+                {
+                    dst = new LeafPile();
+                    dst.X = targetX;
+                    dst.Y = _floorY;
+                }
+                if (dst.Count >= MaxPileLeaves) break;
+                dst.AddLeaf(_rand, g.ColorIdx, g.Size);
+                _leaves.RemoveAt(i);
+                gathered++;
+            }
+
+            if (dst != null && dst.Count > 0)
+            {
+                dst.X = Math.Max(minX, Math.Min(maxX, dst.X + dir * 0.7f));
+                dst.Y = _floorY;
+                MergeOrAddFloorPile(dst);
+            }
+            return gathered;
+        }
+
+        /// <summary>Tosses a bright shower of autumn leaves upward into the air.</summary>
+        public void SpawnLeafTossShower(float x, float y, float vxBias, int count, LeafPile sourcePile = null)
+        {
+            int fromPile = 0;
+            if (sourcePile != null && _piles.Contains(sourcePile) && sourcePile.Count > 4)
+            {
+                fromPile = Math.Min(count / 2, sourcePile.Count - 4);
+            }
+            for (int k = 0; k < count; k++)
+            {
+                int ci;
+                float size = 9.0f + (float)(_rand.NextDouble() * 2.5);
+                if (k < fromPile && sourcePile.Count > 4)
+                {
+                    PileLeaf pl = sourcePile.TakeTopLeaf();
+                    ci = pl.ColorIdx;
+                    size = pl.Size;
+                }
+                else
+                {
+                    ci = _rand.Next(0, Palette.Length);
+                }
+                float vx = vxBias + (float)((_rand.NextDouble() - 0.5) * 5.6);
+                float vy = -(4.8f + (float)(_rand.NextDouble() * 3.4));
+                SpawnFlying(x + (float)((_rand.NextDouble() - 0.5) * 14.0), y, vx, vy, ci, size, (float)(_rand.NextDouble() * 360.0));
+            }
+        }
+
+        /// <summary>Draws a single crisp autumn leaf at (x, y) for head-perched details.</summary>
+        public static void DrawSingleLeaf(Graphics g, float x, float y, float angleDeg, float size, int colorIdx, float alpha)
+        {
+            int ci = Math.Max(0, Math.Min(Palette.Length - 1, colorIdx));
+            int a = Math.Max(0, Math.Min(255, (int)(238f * alpha)));
+            if (a <= 2) return;
+            double rad = angleDeg * Math.PI / 180.0;
+            float cos = (float)Math.Cos(rad), sin = (float)Math.Sin(rad);
+            PointF[] pts = new PointF[UnitLeaf.Length];
+            for (int i = 0; i < UnitLeaf.Length; i++)
+            {
+                float ux = UnitLeaf[i].X * size;
+                float uy = UnitLeaf[i].Y * size;
+                pts[i] = new PointF(x + ux * cos - uy * sin, y + ux * sin + uy * cos);
+            }
+            using (SolidBrush br = new SolidBrush(Color.FromArgb(a, Palette[ci])))
+            using (Pen outline = new Pen(Color.FromArgb(a / 2, 75, 32, 12), 1f))
+            using (Pen vein = new Pen(Color.FromArgb((int)(110f * alpha), 90, 40, 12), 1f))
+            {
+                g.FillPolygon(br, pts);
+                g.DrawPolygon(outline, pts);
+                g.DrawLine(vein, x + 0.55f * size * sin, y - 0.55f * size * cos, x - 0.5f * size * sin, y + 0.5f * size * cos);
+            }
+        }
+
         /// <summary>Right-click on a pile: all its leaves explode into the air.</summary>
         public void Burst(LeafPile p)
         {

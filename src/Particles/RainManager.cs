@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using BoWeather;
 
 namespace BoWeather.Particles
 {
@@ -52,7 +53,7 @@ namespace BoWeather.Particles
     /// rainbow shown when the rain stops. Coordinates are local to one monitor's overlay. Public
     /// methods are called while the overlay's interaction lock is held.
     /// </summary>
-    public class RainManager
+    public partial class RainManager
     {
         public const int MaxPlacedBuckets = 5;
         public const float BucketCapacity = 60f;
@@ -70,9 +71,32 @@ namespace BoWeather.Particles
         private readonly List<PlacedBucket> _buckets = new List<PlacedBucket>();
         private readonly List<RainCharacter> _characters = new List<RainCharacter>();
         public const int MaxCharacters = 4;
+        private static readonly object _totalCharLock = new object();
+        private static int _totalCharacters = 0;
 
-        /// <summary>Used for the characters on firefly nights: no umbrella poses, no rainbow when leaving.</summary>
+        /// <summary>Live characters across every monitor.</summary>
+        public static int TotalCharacters { get { lock (_totalCharLock) { return _totalCharacters; } } }
+
+        /// <summary>Summons a character on the main monitor ("girl" or "boy"), wired by OverlayForm.</summary>
+        public static Func<string, bool> RequestAddCharacter;
+
+        /// <summary>Clear / dry weather: no umbrella poses, no water landing ripples.</summary>
         public bool NightMode;
+
+        /// <summary>Firefly season: net catching and jar watching / carrying / opening active.</summary>
+        public bool FirefliesActive;
+
+        /// <summary>Snow season: snowman/tree admiring, snowplow reaction, breath puffs, snowflake catching.</summary>
+        public bool SnowActive;
+        public SnowballManager Snowballs;
+        public ChristmasManager Christmas;
+        public SnowplowManager Snowplow;
+        public Func<float, float, float, float, Particle> FindSnowflake;
+
+        /// <summary>Autumn season: leaf pile jump/inspect, footstep rustle, blower reaction, leaf catch & head leaf.</summary>
+        public bool AutumnActive;
+        public LeafManager Leaves;
+        public Func<float, float, float, float, Particle> FindAutumnLeaf;
 
         /// <summary>Firefly nights: the jars (also catches from / releases to the sky). Set by ParticleSystem.</summary>
         public FireflyJarManager Jars;
@@ -105,21 +129,28 @@ namespace BoWeather.Particles
         private float _dragVx = 0f;
         private RainCharacter _dragChar = null;
         private bool _charDragging = false;
-        private float _pressX, _pressY;
+        private float _pressX, _pressY, _prevCharX;
 
-        public bool HasItems
+        public bool HasRainProps
         {
             get
             {
-                if (_rainbowFrame >= 0 || _drops.Count > 0 || _ripples.Count > 0 || _buckets.Count > 0 || _characters.Count > 0 || _stops.Count > 0) return true;
+                if (_rainbowFrame >= 0 || _drops.Count > 0 || _ripples.Count > 0 || _buckets.Count > 0 || _stops.Count > 0) return true;
                 for (int i = 0; i < _level.Length; i++) if (_level[i] > 0.05f) return true;
                 return false;
             }
         }
 
+        public bool HasItems
+        {
+            get { return HasRainProps || _characters.Count > 0; }
+        }
+
         public int PlacedBucketCount { get { return _buckets.Count; } }
         public IList<PlacedBucket> Buckets { get { return _buckets.AsReadOnly(); } }
-        public bool IsToolActive { get { return _toolDown || _dragBucket != null || _dragChar != null || _dragStop != null; } }
+        public bool IsToolActive { get { return _toolDown || _dragBucket != null || _dragStop != null; } }
+        public bool IsCharacterInteracting { get { return _dragChar != null; } }
+        public bool HasTransferableCharacterDrag { get { return _dragChar != null && _charDragging; } }
         public float HeldBucketWater { get { return _heldWater; } }
         public float MopWetness { get { return _mopWet; } }
         public bool IsRainbowVisible { get { return _rainbowFrame >= 0; } }
@@ -339,7 +370,7 @@ namespace BoWeather.Particles
         /// <summary>Adds a character ("girl" or "boy") on the taskbar. False if the limit is reached or the images are missing.</summary>
         public bool AddCharacter(string kind)
         {
-            if (_fadingAll || CharacterCount >= MaxCharacters) return false;
+            if (TotalCharacters >= MaxCharacters) return false;
             CharacterSpriteSet sprites = CharacterSprites.Get(kind);
             if (sprites == null) return false;
 
@@ -356,7 +387,12 @@ namespace BoWeather.Particles
             c.MeetCooldown = 120;
             c.NightMode = NightMode;
             c.NetCooldown = 300 + _rand.Next(0, 420);
+            c.Slot = CharacterLooks.TakeSlot(kind);
+            c.Look = c.Slot > 0 ? CharacterLooks.LookFor(kind, c.Slot) : new CharacterLook();
+            CharacterSpriteSet dressed = CharacterSprites.ForLook(kind, c.Look, NightMode);   // saved outfit (e.g. yukata)
+            if (dressed != null) c.Sprites = dressed;
             _characters.Add(c);
+            lock (_totalCharLock) { _totalCharacters++; }
             return true;
         }
 
@@ -374,6 +410,48 @@ namespace BoWeather.Particles
             return null;
         }
 
+        private void RemoveCharacterAt(int i)
+        {
+            RainCharacter c = _characters[i];
+            _characters.RemoveAt(i);
+            if (_dragChar == c) { _dragChar = null; _charDragging = false; }
+            CharacterLooks.ReleaseSlot(c.Kind, c.Slot);
+            lock (_totalCharLock) { if (_totalCharacters > 0) _totalCharacters--; }
+        }
+
+        /// <summary>Moves all characters from a closing secondary monitor back to the primary monitor without altering total count.</summary>
+        public void TransferAllCharactersTo(RainManager dst)
+        {
+            if (dst == null || dst == this || _characters.Count == 0) return;
+            _dragChar = null;
+            _charDragging = false;
+            int dstW = dst._screenW > 0 ? dst._screenW : 1920;
+            for (int i = 0; i < _characters.Count; i++)
+            {
+                RainCharacter c = _characters[i];
+                Unpair(c);
+                LeaveShelter(c);
+                ClearFireflyActivity(c, true);
+                ClearSnowActivity(c);
+                ClearAutumnActivity(c);
+                c.HeadLeafTimer = 0;
+                c.Window = IntPtr.Zero;
+                c.LastBucket = null;
+                c.X = Math.Max(70f, Math.Min(dstW - 70f, c.X));
+                c.Y = dst._floorY;
+                c.Vy = 0f;
+                if (c.State == RainCharacter.StateHeld || c.State == RainCharacter.StateFalling)
+                {
+                    c.State = RainCharacter.StateWalk;
+                    c.Timer = 240;
+                    c.FrameTick = 0;
+                }
+                dst.SyncCharacterWeather(c, dst.NightMode);
+                dst._characters.Add(c);
+            }
+            _characters.Clear();
+        }
+
         /// <summary>Right-click: the character goes home (fades away).</summary>
         public void SendHome(RainCharacter c)
         {
@@ -382,6 +460,9 @@ namespace BoWeather.Particles
             LeaveShelter(c);
             ReleaseNet(c, false);
             DropCarriedJar(c);
+            ClearSnowActivity(c);
+            ClearAutumnActivity(c);
+            c.HeadLeafTimer = 0;
             c.Leaving = true;
         }
 
@@ -449,6 +530,8 @@ namespace BoWeather.Particles
             ReleaseNet(c, false);     // clicked while holding a full net: the fireflies fly out
             DropCarriedJar(c);        // carrying a jar: put it down first
             if (c.InJarAction) c.JarActCooldown = 1200;
+            ClearSnowActivity(c);
+            ClearAutumnActivity(c);
             c.State = RainCharacter.StateWave;
             c.Timer = 100;
         }
@@ -467,38 +550,52 @@ namespace BoWeather.Particles
             {
                 RainCharacter c = _characters[i];
 
-                // Fading in / out. When the rain stops they stay to point at the rainbow, then go home.
+                // Fading in / out. Characters persist across every season; only SendHome removes them.
                 if (c.Leaving)
                 {
                     c.Alpha -= 0.03f;
-                    if (c.Alpha <= 0f) { _characters.RemoveAt(i); continue; }
+                    if (c.Alpha <= 0f) { RemoveCharacterAt(i); continue; }
                 }
-                else if (_fadingAll)
+                else
                 {
-                    if (rainbowShowing && c.State != RainCharacter.StateHeld)
+                    if (c.Alpha < 1f) c.Alpha = Math.Min(1f, c.Alpha + 0.04f);
+                    if (NightMode && !c.NightMode)
                     {
-                        if (c.State != RainCharacter.StateRainbow && c.State != RainCharacter.StateFalling)
+                        if (rainbowShowing && c.State != RainCharacter.StateHeld && c.State != RainCharacter.StateFalling)
                         {
-                            Unpair(c);
-                            LeaveShelter(c);
-                            c.State = RainCharacter.StateRainbow;
+                            if (c.State != RainCharacter.StateRainbow)
+                            {
+                                Unpair(c);
+                                LeaveShelter(c);
+                                c.State = RainCharacter.StateRainbow;
+                            }
+                        }
+                        else
+                        {
+                            SyncCharacterWeather(c, true);
                         }
                     }
-                    else
+                    else if (!NightMode && c.NightMode)
                     {
-                        c.Alpha -= 0.03f;
-                        if (c.Alpha <= 0f) { _characters.RemoveAt(i); continue; }
+                        SyncCharacterWeather(c, false);
                     }
-                }
-                else if (c.Alpha < 1f)
-                {
-                    c.Alpha = Math.Min(1f, c.Alpha + 0.04f);
                 }
 
                 if (c.MeetCooldown > 0) c.MeetCooldown--;
                 if (c.NetCooldown > 0) c.NetCooldown--;
                 if (c.JarActCooldown > 0) c.JarActCooldown--;
+                if (c.PlowCooldown > 0) c.PlowCooldown--;
+                if (c.SnowCatchCooldown > 0) c.SnowCatchCooldown--;
+                if (c.FightCooldown > 0) c.FightCooldown--;
+                if (c.CozyCooldown > 0) c.CozyCooldown--;
+                if (c.BlowerCooldown > 0) c.BlowerCooldown--;
+                if (c.LeafCatchCooldown > 0) c.LeafCatchCooldown--;
+                if (c.LeafTossCooldown > 0) c.LeafTossCooldown--;
+                if (c.SweepCooldown > 0) c.SweepCooldown--;
+                if (c.AutumnCozyCooldown > 0) c.AutumnCozyCooldown--;
                 if (c.NetFlies.Count > 0 && Jars != null) Jars.AnimateNetFlies(c.NetFlies);
+                if (SnowActive && c.NightMode && !c.Leaving) UpdateCharacterBreath(c);
+                if (AutumnActive && c.NightMode && !c.Leaving) UpdateHeadLeaf(c);
                 if (c.State == RainCharacter.StateHeld) continue;
 
                 if (c.State == RainCharacter.StateFalling)
@@ -518,7 +615,10 @@ namespace BoWeather.Particles
                     {
                         c.Y = _floorY; c.Vy = 0f; c.Window = IntPtr.Zero;
                         c.State = RainCharacter.StateIdle; c.Timer = 60;
-                        for (int k = 0; k < 4; k++) AddRipple(c.X + (k - 1.5f) * 9f, SurfaceY(c.X), 12f);
+                        if (!c.NightMode)
+                        {
+                            for (int k = 0; k < 4; k++) AddRipple(c.X + (k - 1.5f) * 9f, SurfaceY(c.X), 12f);
+                        }
                     }
                     continue;
                 }
@@ -541,6 +641,8 @@ namespace BoWeather.Particles
                         // Window closed or minimised: fall down
                         Unpair(c);
                         LeaveShelter(c);
+                        ClearSnowActivity(c);
+                        ClearAutumnActivity(c);
                         c.Window = IntPtr.Zero;
                         c.State = RainCharacter.StateFalling;
                         c.PrevY = c.Y;
@@ -588,8 +690,25 @@ namespace BoWeather.Particles
                 }
 
                 c.Timer--;
-                if (NightMode && UpdateNet(c, minX, maxX)) continue;
-                if (NightMode && c.InJarAction) { UpdateJarAction(c, screenW); continue; }
+                if (SnowActive && c.NightMode && CheckSnowplowReaction(c, minX, maxX)) continue;
+                if (AutumnActive && c.NightMode && CheckBlowerReaction(c, minX, maxX)) continue;
+                if (FirefliesActive && UpdateNet(c, minX, maxX)) continue;
+                if (FirefliesActive && c.InJarAction) { UpdateJarAction(c, screenW); continue; }
+                if (SnowActive && c.State == RainCharacter.StatePlowReact) { UpdatePlowReact(c, minX, maxX); continue; }
+                if (SnowActive && c.State == RainCharacter.StateSnowmanWatch) { UpdateSnowmanWatch(c); continue; }
+                if (SnowActive && c.State == RainCharacter.StateTreeWatch) { UpdateTreeWatch(c); continue; }
+                if (SnowActive && c.State == RainCharacter.StateSnowCatch) { UpdateSnowCatch(c); continue; }
+                if (SnowActive && c.State == RainCharacter.StateSnowFight) { UpdateSnowFight(c, minX, maxX); continue; }
+                if (SnowActive && c.State == RainCharacter.StateWarmHands) { UpdateWarmHands(c); continue; }
+                if (SnowActive && c.State == RainCharacter.StateHotCocoa) { UpdateHotCocoa(c); continue; }
+                if (AutumnActive && c.State == RainCharacter.StateBlowerReact) { UpdateBlowerReact(c, minX, maxX); continue; }
+                if (AutumnActive && c.State == RainCharacter.StateLeafJump) { UpdateLeafJump(c, minX, maxX); continue; }
+                if (AutumnActive && c.State == RainCharacter.StatePileInspect) { UpdatePileInspect(c); continue; }
+                if (AutumnActive && c.State == RainCharacter.StateLeafCatch) { UpdateLeafCatch(c); continue; }
+                if (AutumnActive && c.State == RainCharacter.StateLeafToss) { UpdateLeafToss(c, minX, maxX); continue; }
+                if (AutumnActive && c.State == RainCharacter.StateLeafSweep) { UpdateLeafSweep(c, minX, maxX); continue; }
+                if (AutumnActive && c.State == RainCharacter.StateYakiImo) { UpdateYakiImo(c); continue; }
+                if (AutumnActive && c.State == RainCharacter.StateHotTea) { UpdateHotTea(c); continue; }
                 if (c.InShelter)
                 {
                     UpdateShelterState(c);
@@ -618,6 +737,7 @@ namespace BoWeather.Particles
                         c.Facing = dxT > 0 ? 1 : -1;
                     }
                     MoveCharacterBy(c, c.Facing * WalkSpeed);
+                    if (AutumnActive && c.NightMode) RustleGroundLeaves(c);
                     if (++c.FrameTick >= WalkFrameTicks)
                     {
                         c.FrameTick = 0;
@@ -626,7 +746,7 @@ namespace BoWeather.Particles
                     if (!c.ShelterHeading && ((c.X < minX && c.Facing < 0) || (c.X > maxX && c.Facing > 0))) c.Facing = -c.Facing;
                     if (c.ShelterHeading) continue;
                     if (c.LastStop != null && (!_stops.Contains(c.LastStop) || Math.Abs(c.LastStop.X - c.X) > 260f)) c.LastStop = null;
-                    if (TryShelter(c)) continue;
+                    if (!NightMode && !_fadingAll && TryShelter(c)) continue;
 
                     if (c.Partner != null)
                     {
@@ -648,10 +768,20 @@ namespace BoWeather.Particles
                     }
 
                     if (c.LastBucket != null && (Math.Abs(c.LastBucket.X - c.X) > 150f || !_buckets.Contains(c.LastBucket))) c.LastBucket = null;
-                    if (c.Window == IntPtr.Zero && ReactToBucket(c)) continue;
-                    if (NightMode && ReactToJar(c)) continue;
+                    if (!NightMode && !_fadingAll && c.Window == IntPtr.Zero && ReactToBucket(c)) continue;
+                    if (FirefliesActive && ReactToJar(c)) continue;
                     if (TryMeet(c)) continue;
-                    if (NightMode && TryStartNet(c, i)) continue;
+                    if (FirefliesActive && TryStartNet(c, i)) continue;
+                    if (SnowActive && ReactToSnowman(c, minX, maxX)) continue;
+                    if (SnowActive && ReactToTree(c, minX, maxX)) continue;
+                    if (SnowActive && TryStartSnowFight(c, minX, maxX)) continue;
+                    if (SnowActive && TryStartCozyBreak(c)) continue;
+                    if (SnowActive && TryStartSnowCatch(c)) continue;
+                    if (AutumnActive && ReactToLeafPile(c, minX, maxX)) continue;
+                    if (AutumnActive && TryStartLeafTossPair(c, minX, maxX)) continue;
+                    if (AutumnActive && TryStartLeafSweep(c)) continue;
+                    if (AutumnActive && TryStartAutumnCozyBreak(c)) continue;
+                    if (AutumnActive && TryStartLeafCatch(c)) continue;
 
                     if (c.Timer <= 0)
                     {
@@ -733,7 +863,7 @@ namespace BoWeather.Particles
         private bool TryStartNet(RainCharacter c, int index)
         {
             if (Jars == null || FindFirefly == null || c.Sprites == null || !c.Sprites.HasNet) return false;
-            if (c.NetCooldown > 0 || c.Partner != null || c.MeetWith != null || c.Leaving || _fadingAll || Jars.IsFading) return false;
+            if (c.NetCooldown > 0 || c.Partner != null || c.MeetWith != null || c.Leaving || !FirefliesActive || Jars.IsFading) return false;
             if (((int)_tick + index * 7) % 20 != 0) return false;
             int users = 0;
             foreach (RainCharacter o in _characters) if (o.InNetAction) users++;
@@ -808,7 +938,7 @@ namespace BoWeather.Particles
                 }
                 return false;
             }
-            if (Jars == null || !c.Sprites.HasNet || _fadingAll) { EndNet(c, false); return true; }
+            if (Jars == null || !c.Sprites.HasNet || !FirefliesActive) { EndNet(c, false); return true; }
 
             switch (c.State)
             {
@@ -1056,7 +1186,7 @@ namespace BoWeather.Particles
         /// <summary>After watching a jar alone: a full one is sometimes opened, any one is sometimes carried elsewhere.</summary>
         private bool TryJarAction(RainCharacter c, FireflyJar j)
         {
-            if (Jars == null || c.JarActCooldown > 0 || _fadingAll) return false;
+            if (Jars == null || c.JarActCooldown > 0 || !FirefliesActive || Jars.IsFading) return false;
             if (j.Flies.Count >= FireflyJarManager.JarCapacity && c.Sprites.HasJarOpen && _rand.Next(0, 2) == 0)
             {
                 // Feels sorry for a full jar: lets a few out
@@ -1127,7 +1257,10 @@ namespace BoWeather.Particles
         private void UpdateJarAction(RainCharacter c, int screenW)
         {
             FireflyJar j = c.CarryJar;
-            if (Jars == null || j == null || _fadingAll || !Jars.Jars.Contains(j) || j.Grabbed) { EndJarAction(c, false); return; }
+            if (Jars == null || j == null || !FirefliesActive || Jars.IsFading || !Jars.Jars.Contains(j) || j.Grabbed) { EndJarAction(c, false); return; }
+            // Changed into an outfit without pictures for this: put the jar down and walk on
+            bool carrying = c.State != RainCharacter.StateJarOpen;
+            if (carrying ? !c.Sprites.HasJarCarry : !c.Sprites.HasJarOpen) { EndJarAction(c, false); return; }
 
             switch (c.State)
             {
@@ -1168,6 +1301,7 @@ namespace BoWeather.Particles
                         }
                         c.Facing = d > 0 ? 1 : -1;
                         MoveCharacterBy(c, c.Facing * WalkSpeed);
+                    if (AutumnActive && c.NightMode) RustleGroundLeaves(c);
                         AnimateWalk(c);
                     }
                     // The jar goes along in their hands
@@ -1589,7 +1723,7 @@ namespace BoWeather.Particles
             }
         }
 
-        private void DrawCharacters(Graphics g)
+        public void DrawCharacters(Graphics g)
         {
             if (_characters.Count == 0) return;
             InterpolationMode oldMode = g.InterpolationMode;
@@ -1610,12 +1744,32 @@ namespace BoWeather.Particles
                     {
                         hop = -Math.Abs((float)Math.Sin(c.Timer * 0.22f)) * 7f;  // little happy hops until a wave image exists
                     }
+                    else if (c.State == RainCharacter.StatePlowReact && c.PlowPhase == 0)
+                    {
+                        float pt = Math.Max(0f, Math.Min(1f, c.PlowHopTick / 24f));
+                        hop = -(float)Math.Sin(pt * Math.PI) * 18f;
+                    }
+                    else if (c.State == RainCharacter.StateLeafJump && c.LeafJumpPhase == 1)
+                    {
+                        float pt = Math.Max(0f, Math.Min(1f, c.LeafJumpTick / 28f));
+                        hop = -(float)Math.Sin(pt * Math.PI) * 34f;
+                    }
+                    else if (c.State == RainCharacter.StateBlowerReact)
+                    {
+                        hop = -(float)Math.Abs(Math.Sin(_tick * 0.45f)) * 2.5f;
+                    }
+                    else if (c.State == RainCharacter.StateLeafToss && c.LeafTossPhase == 2)
+                    {
+                        float tt = Math.Max(0f, Math.Min(1f, (26 - c.Timer) / 26f));
+                        hop = -(float)Math.Sin(tt * Math.PI) * 8f;
+                    }
                     int x = (int)Math.Round(c.X - f.OffsetX);
                     int y = (int)Math.Round(c.Y - f.OffsetY + hop);
+                    Bitmap img = CharacterLooks.ImageFor(c, f) ?? f.Image;
 
                     if (c.Alpha >= 0.99f)
                     {
-                        g.DrawImage(f.Image, x, y, f.Image.Width, f.Image.Height);
+                        g.DrawImage(img, x, y, img.Width, img.Height);
                     }
                     else
                     {
@@ -1624,16 +1778,22 @@ namespace BoWeather.Particles
                             ColorMatrix cm = new ColorMatrix();
                             cm.Matrix33 = c.Alpha;
                             ia.SetColorMatrix(cm);
-                            g.DrawImage(f.Image, new Rectangle(x, y, f.Image.Width, f.Image.Height), 0, 0, f.Image.Width, f.Image.Height, GraphicsUnit.Pixel, ia);
+                            g.DrawImage(img, new Rectangle(x, y, img.Width, img.Height), 0, 0, img.Width, img.Height, GraphicsUnit.Pixel, ia);
                         }
                     }
 
-                    if (c.NightMode)
+                    CharacterLooks.DrawHat(g, c, f, x, y, c.Alpha);
+
+                    if (FirefliesActive && c.NightMode)
                     {
                         DrawJarLight(g, c, f, x, y);
                         if (c.CarryJar != null && c.CarryJar.Carried && f.HasJar)
                             FireflyJarManager.DrawFliesInHeldJar(g, c.X + f.JarX, c.Y + f.JarY + hop, c.CarryJar.Flies, c.Alpha);
                         DrawCharacterNet(g, c, f, hop);
+                    }
+                    else if (SnowActive && c.NightMode)
+                    {
+                        DrawTreeLight(g, c, f, x, y);
                     }
 
                     // A small heart rises when clicked, and between the two when they meet
@@ -1668,20 +1828,125 @@ namespace BoWeather.Particles
                         float t = 1f - c.Timer / 110f;
                         DrawHeart(g, mx, c.Y - f.OffsetY + 46f - t * 18f, 6.5f, Math.Min(1f, (1f - t) * 2.5f) * c.Alpha);
                     }
+                    if (SnowActive && c.NightMode)
+                    {
+                        DrawCharacterSnowIndicators(g, c, f, hop);
+                    }
+                    if (AutumnActive && c.NightMode)
+                    {
+                        DrawCharacterAutumnIndicators(g, c, f, x, y, hop);
+                    }
                 }
             }
+            if (SnowActive) DrawSnowFx(g);
+            if (AutumnActive) DrawAutumnFx(g);
             g.InterpolationMode = oldMode;
         }
         // ------------------------------------------------------------------
         // Leaving rain / rainbow
         // ------------------------------------------------------------------
 
+        public void InitWeather(EffectType weather)
+        {
+            NightMode = (weather != EffectType.Rain);
+            FirefliesActive = (weather == EffectType.Fireflies);
+            SnowActive = (weather == EffectType.Snow);
+            AutumnActive = (weather == EffectType.AutumnLeaves);
+        }
+
+        private void ClearFireflyActivity(RainCharacter c, bool fading)
+        {
+            if (c == null) return;
+            ReleaseNet(c, fading);
+            DropCarriedJar(c);
+            c.WatchJar = null;
+            c.LastJar = null;
+            c.JarHeading = false;
+            if (c.InNetAction || c.InJarAction || c.State == RainCharacter.StateJarWatch)
+            {
+                c.State = RainCharacter.StateWalk;
+                c.Timer = 240 + _rand.Next(0, 240);
+                c.FrameTick = 0;
+                c.NetPhase = 0;
+            }
+        }
+
+        private void SyncCharacterWeather(RainCharacter c, bool nightMode)
+        {
+            if (c == null || c.NightMode == nightMode) return;
+            c.NightMode = nightMode;
+            CharacterSpriteSet dressed = CharacterSprites.ForLook(c.Kind, c.Look, nightMode);
+            if (dressed != null) c.Sprites = dressed;
+            if (c.State == RainCharacter.StateRainbow)
+            {
+                c.State = RainCharacter.StateWalk;
+                c.Timer = 240 + _rand.Next(0, 240);
+                c.FrameTick = 0;
+            }
+            if (nightMode && (c.InShelter || c.Shelter != null)) LeaveShelter(c);
+        }
+
+        public void SetWeather(EffectType oldWeather, EffectType newWeather)
+        {
+            bool isRain = (newWeather == EffectType.Rain);
+            bool isFireflies = (newWeather == EffectType.Fireflies);
+            bool isSnow = (newWeather == EffectType.Snow);
+            bool isAutumn = (newWeather == EffectType.AutumnLeaves);
+            NightMode = !isRain;
+            FirefliesActive = isFireflies;
+            SnowActive = isSnow;
+            AutumnActive = isAutumn;
+
+            if (oldWeather == EffectType.Snow && !isSnow)
+            {
+                ClearAllSnowActivity();
+            }
+            if (oldWeather == EffectType.AutumnLeaves && !isAutumn)
+            {
+                ClearAllAutumnActivity();
+            }
+
+            if (oldWeather == EffectType.Rain && !isRain)
+            {
+                CancelTool();
+                _fadingAll = true;
+                _rainbowFrame = 0;
+                for (int i = 0; i < _characters.Count; i++)
+                {
+                    RainCharacter c = _characters[i];
+                    LeaveShelter(c);
+                    c.LastBucket = null;
+                    if (c.State == RainCharacter.StateHeld || c.State == RainCharacter.StateFalling)
+                    {
+                        SyncCharacterWeather(c, true);
+                    }
+                }
+            }
+            else if (oldWeather != EffectType.Rain && isRain)
+            {
+                StopFadingAll();
+                for (int i = 0; i < _characters.Count; i++)
+                {
+                    RainCharacter c = _characters[i];
+                    ClearFireflyActivity(c, true);
+                    SyncCharacterWeather(c, false);
+                }
+            }
+            else if (oldWeather == EffectType.Fireflies && !isFireflies)
+            {
+                for (int i = 0; i < _characters.Count; i++)
+                {
+                    ClearFireflyActivity(_characters[i], true);
+                }
+            }
+        }
+
         public void StartFadingAll()
         {
             CancelTool();
             _fadingAll = true;
             _rainbowFrame = NightMode ? -1 : 0;
-            foreach (RainCharacter c in _characters) { ReleaseNet(c, true); DropCarriedJar(c); }   // the weather changes: nets open, jars put down
+            foreach (RainCharacter c in _characters) ClearFireflyActivity(c, true);
         }
 
         public void StopFadingAll()
@@ -1689,6 +1954,7 @@ namespace BoWeather.Particles
             _fadingAll = false;
             _rainbowFrame = -1;
             for (int i = 0; i < _buckets.Count; i++) _buckets[i].Alpha = 1f;
+            for (int i = 0; i < _stops.Count; i++) _stops[i].Alpha = 1f;
             for (int i = 0; i < _characters.Count; i++)
             {
                 RainCharacter c = _characters[i];
@@ -1774,6 +2040,102 @@ namespace BoWeather.Particles
         }
 
         // ------------------------------------------------------------------
+        // Character mouse interaction (all seasons)
+        // ------------------------------------------------------------------
+
+        public bool BeginCharacterInteract(float x, float y)
+        {
+            CancelCharacterInteract();
+            RainCharacter ch = HitCharacter(x, y);
+            if (ch == null) return false;
+            if (NightMode && !ch.NightMode) SyncCharacterWeather(ch, true);
+            _dragChar = ch;
+            _charDragging = false;
+            _pressX = x; _pressY = y; _prevCharX = x;
+            ch.GrabOffsetX = x - ch.X;
+            ch.GrabOffsetY = y - ch.Y;
+            return true;
+        }
+
+        public void MoveCharacterInteract(float x, float y)
+        {
+            if (_dragChar == null) return;
+            float dx = x - _prevCharX;
+            _prevCharX = x;
+            if (!_charDragging && (Math.Abs(x - _pressX) > 6f || Math.Abs(y - _pressY) > 6f))
+            {
+                _charDragging = true;
+                Unpair(_dragChar);
+                LeaveShelter(_dragChar);
+                _dragChar.Window = IntPtr.Zero;
+                if (_dragChar.InNetAction) _dragChar.NetCooldown = 600 + _rand.Next(0, 400);
+                _dragChar.NetTarget = null;
+                _dragChar.NetJar = null;
+                DropCarriedJar(_dragChar);
+                if (_dragChar.InJarAction) _dragChar.JarActCooldown = 1200;
+                ClearSnowActivity(_dragChar);
+                ClearAutumnActivity(_dragChar);
+                if (NightMode && !_dragChar.NightMode) SyncCharacterWeather(_dragChar, true);
+                _dragChar.State = RainCharacter.StateHeld;
+            }
+            if (_charDragging)
+            {
+                _dragChar.X = x - _dragChar.GrabOffsetX;
+                _dragChar.Y = y - _dragChar.GrabOffsetY;
+                if (Math.Abs(dx) > 1.5f) _dragChar.Facing = dx > 0 ? 1 : -1;
+            }
+        }
+
+        public void EndCharacterInteract(float x, float y, WindowManager winMgr)
+        {
+            if (_dragChar == null) return;
+            MoveCharacterInteract(x, y);
+            if (_charDragging) PlaceCharacter(_dragChar, winMgr);
+            else if (!_dragChar.Leaving) StartWave(_dragChar);
+            _dragChar = null;
+            _charDragging = false;
+        }
+
+        public void CancelCharacterInteract()
+        {
+            if (_dragChar != null)
+            {
+                if (_charDragging)
+                {
+                    _dragChar.State = _dragChar.Y < _floorY - 2f ? RainCharacter.StateFalling : RainCharacter.StateIdle;
+                    _dragChar.PrevY = _dragChar.Y;
+                    _dragChar.Timer = 60;
+                }
+                _dragChar = null;
+                _charDragging = false;
+            }
+        }
+
+        /// <summary>Moves a dragged character to another monitor's manager during any season (never blocked by rain fading).</summary>
+        public bool TransferCharacterDragTo(RainManager dst, float dstX, float dstY)
+        {
+            if (dst == null || dst == this || _dragChar == null || !_charDragging) return false;
+            RainCharacter c = _dragChar;
+            _characters.Remove(c);
+            _dragChar = null;
+            _charDragging = false;
+
+            c.Window = IntPtr.Zero;
+            c.LastBucket = null;
+            ClearSnowActivity(c);
+            ClearAutumnActivity(c);
+            c.HeadLeafTimer = 0;
+            c.X = dstX - c.GrabOffsetX;
+            c.Y = dstY - c.GrabOffsetY;
+            dst.SyncCharacterWeather(c, dst.NightMode);
+            dst._characters.Add(c);
+            dst._dragChar = c;
+            dst._charDragging = true;
+            dst._pressX = dstX; dst._pressY = dstY; dst._prevCharX = dstX;
+            return true;
+        }
+
+        // ------------------------------------------------------------------
         // Tools (mouse hook)
         // ------------------------------------------------------------------
 
@@ -1789,26 +2151,15 @@ namespace BoWeather.Particles
                 PlacedBucket b = HitBucket(x, y);
                 if (b == null)
                 {
-                    // A character: a click makes it wave, a drag picks it up
-                    RainCharacter ch = HitCharacter(x, y);
-                    if (ch == null)
-                    {
-                        BusStop st = HitBusStop(x, y);
-                        if (st == null) return false;
-                        EvictStop(st);
-                        _dragStop = st;
-                        st.Grabbed = true;
-                        st.Falling = false;
-                        st.Window = IntPtr.Zero;
-                        st.GrabOffsetX = x - st.X;
-                        st.GrabOffsetY = y - st.Y;
-                        return true;
-                    }
-                    _dragChar = ch;
-                    _charDragging = false;
-                    _pressX = x; _pressY = y;
-                    ch.GrabOffsetX = x - ch.X;
-                    ch.GrabOffsetY = y - ch.Y;
+                    BusStop st = HitBusStop(x, y);
+                    if (st == null) return false;
+                    EvictStop(st);
+                    _dragStop = st;
+                    st.Grabbed = true;
+                    st.Falling = false;
+                    st.Window = IntPtr.Zero;
+                    st.GrabOffsetX = x - st.X;
+                    st.GrabOffsetY = y - st.Y;
                     return true;
                 }
                 _dragBucket = b;
@@ -1849,65 +2200,21 @@ namespace BoWeather.Particles
                 _dragStop.X = x - _dragStop.GrabOffsetX;
                 _dragStop.Y = y - _dragStop.GrabOffsetY;
             }
-
-            if (_dragChar != null)
-            {
-                if (!_charDragging && (Math.Abs(x - _pressX) > 6f || Math.Abs(y - _pressY) > 6f))
-                {
-                    _charDragging = true;
-                    Unpair(_dragChar);
-                    LeaveShelter(_dragChar);
-                    _dragChar.Window = IntPtr.Zero;
-                    if (_dragChar.InNetAction) _dragChar.NetCooldown = 600 + _rand.Next(0, 400);
-                    _dragChar.NetTarget = null;    // a full net comes along; after landing they decide again
-                    _dragChar.NetJar = null;
-                    DropCarriedJar(_dragChar);
-                    if (_dragChar.InJarAction) _dragChar.JarActCooldown = 1200;
-                    _dragChar.State = RainCharacter.StateHeld;
-                }
-                if (_charDragging)
-                {
-                    _dragChar.X = x - _dragChar.GrabOffsetX;
-                    _dragChar.Y = y - _dragChar.GrabOffsetY;
-                    if (Math.Abs(dx) > 1.5f) _dragChar.Facing = dx > 0 ? 1 : -1;
-                }
-            }
         }
 
-        /// <summary>True while a character or standing bucket is being dragged (can move to another monitor).</summary>
+        /// <summary>True while a standing bucket or bus stop is being dragged (can move to another monitor).</summary>
         public bool HasTransferableDrag
         {
-            get { return (_dragChar != null && _charDragging) || _dragBucket != null || _dragStop != null; }
+            get { return _dragBucket != null || _dragStop != null; }
         }
 
         /// <summary>
-        /// The cursor carried a dragged character or bucket onto another monitor: hand it to that monitor's
+        /// The cursor carried a dragged bucket or bus stop onto another monitor: hand it to that monitor's
         /// RainManager, which continues the drag. dstX / dstY are the cursor in the other monitor's coordinates.
         /// </summary>
         public bool TransferDragTo(RainManager dst, float dstX, float dstY)
         {
             if (dst == null || dst == this || dst._fadingAll) return false;
-
-            if (_dragChar != null && _charDragging)
-            {
-                if (dst.CharacterCount >= MaxCharacters) return false;
-                RainCharacter c = _dragChar;
-                _characters.Remove(c);
-                _dragChar = null;
-                _charDragging = false;
-                _toolDown = false;
-
-                c.Window = IntPtr.Zero;
-                c.LastBucket = null;
-                c.X = dstX - c.GrabOffsetX;
-                c.Y = dstY - c.GrabOffsetY;
-                dst._characters.Add(c);
-                dst._dragChar = c;
-                dst._charDragging = true;
-                dst._pressX = dstX; dst._pressY = dstY;
-                dst._toolX = dstX; dst._toolY = dstY; dst._prevToolX = dstX;
-                return true;
-            }
 
             if (_dragStop != null)
             {
@@ -1958,13 +2265,6 @@ namespace BoWeather.Particles
                 PlaceBusStop(_dragStop, winMgr);
                 _dragStop = null;
             }
-            if (_dragChar != null)
-            {
-                if (_charDragging) PlaceCharacter(_dragChar, winMgr);
-                else if (!_dragChar.Leaving && !_fadingAll) StartWave(_dragChar);
-                _dragChar = null;
-                _charDragging = false;
-            }
             _toolDown = false;
         }
 
@@ -1984,17 +2284,6 @@ namespace BoWeather.Particles
                 _dragStop.Falling = _dragStop.Y < _floorY - 2f;
                 _dragStop.PrevY = _dragStop.Y;
                 _dragStop = null;
-            }
-            if (_dragChar != null)
-            {
-                if (_charDragging)
-                {
-                    _dragChar.State = _dragChar.Y < _floorY - 2f ? RainCharacter.StateFalling : RainCharacter.StateIdle;
-                    _dragChar.PrevY = _dragChar.Y;
-                    _dragChar.Timer = 60;
-                }
-                _dragChar = null;
-                _charDragging = false;
             }
             _toolDown = false;
         }
@@ -2028,6 +2317,8 @@ namespace BoWeather.Particles
             UpdatePlacedBuckets(winMgr);
             UpdateBusStops(winMgr);
             UpdateCharacters(winMgr);
+            UpdateSnowFx();
+            UpdateAutumnFx();
             UpdateDrops(winMgr);
             UpdatePuddles(raining);
 
@@ -2265,15 +2556,15 @@ namespace BoWeather.Particles
                 if (_level[c] > 0f) _level[c] = Math.Max(0f, _level[c] - evaporate);
             }
 
-            if (_fadingAll && !HasItems) _fadingAll = false;
+            if (_fadingAll && !HasRainProps) _fadingAll = false;
         }
 
         // ------------------------------------------------------------------
         // Drawing
         // ------------------------------------------------------------------
 
-        /// <summary>Rainbow (behind everything), puddles, ripples, drops and standing buckets.</summary>
-        public void Draw(Graphics g)
+        /// <summary>Rainbow (behind everything), puddles, ripples, drops, bus stops and standing buckets.</summary>
+        public void DrawRainProps(Graphics g)
         {
             if (_rainbowFrame >= 0) DrawRainbow(g);
             DrawPuddles(g);
@@ -2306,7 +2597,12 @@ namespace BoWeather.Particles
                 PlacedBucket b = _buckets[i];
                 RainToolArt.DrawBucket(g, b.X, b.Y - 30f, b.Tilt, b.Water / BucketCapacity, b.Alpha, true, _tick);
             }
+        }
 
+        /// <summary>Rainbow (behind everything), puddles, ripples, drops, standing buckets and characters.</summary>
+        public void Draw(Graphics g)
+        {
+            DrawRainProps(g);
             DrawCharacters(g);
         }
 

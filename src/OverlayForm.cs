@@ -279,12 +279,13 @@ namespace BoWeather
 
         public bool IsPrimary { get { return _isPrimary; } }
         public IList<OverlayForm> SecondaryOverlays { get { return _secondaryOverlays.AsReadOnly(); } }
-        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting || _isLeafInteracting || _isRainInteracting || _isFireflyInteracting; } }
+        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting || _isLeafInteracting || _isRainInteracting || _isFireflyInteracting || _isCatInteracting || _isCharInteracting; } }
+        private bool _isCatInteracting = false;     // the cat is held (or a click on it is in progress)
+        private bool _isCharInteracting = false;    // a human character is held (or a click on it is in progress)
         private bool _isRainInteracting = false;
         private bool _rainConsumedDown = false;
         private bool _isFireflyInteracting = false;
         private bool _fireflyConsumedDown = false;
-        private bool _nightCharDrag = false;      // dragging / clicking a character on a firefly night
 
         /// <summary>Runs an action while this overlay's interaction lock is held (UI panels changing scene state).</summary>
         public void RunLocked(Action action)
@@ -365,6 +366,20 @@ namespace BoWeather
             if (_isPrimary)
             {
                 _particleSystem.SnowplowSummoned += OnPrimarySnowplowSummoned;
+                // "+ Cat" in the tool panels: the cat walks in on the main monitor
+                CatManager.RequestAdd = delegate
+                {
+                    bool added = false;
+                    RunLocked(delegate { added = _particleSystem.Cat.AddCat(); });
+                    return added;
+                };
+                // "+ Siswi" / "+ Siswa" in the tool panels: the character walks in on the main monitor
+                RainManager.RequestAddCharacter = delegate(string kind)
+                {
+                    bool added = false;
+                    RunLocked(delegate { added = _particleSystem.Rain.AddCharacter(kind); });
+                    return added;
+                };
                 SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
                 StartMouseHookThread();
@@ -632,6 +647,16 @@ namespace BoWeather
                 {
                     if (sec != null && !sec.IsDisposed)
                     {
+                        if (_particleSystem != null && _particleSystem.Rain != null && sec._particleSystem != null && sec._particleSystem.Rain != null)
+                        {
+                            lock (_interactionLock)
+                            {
+                                lock (sec._interactionLock)
+                                {
+                                    sec._particleSystem.Rain.TransferAllCharactersTo(_particleSystem.Rain);
+                                }
+                            }
+                        }
                         sec.Close();
                         sec.Dispose();
                     }
@@ -844,14 +869,17 @@ namespace BoWeather
                 {
                     _particleSystem.Rain.CancelTool();
                 }
+                if (!_isCatInteracting && _particleSystem.Cat.IsDragging)
+                {
+                    _particleSystem.Cat.CancelDrag();
+                }
                 if (!_isFireflyInteracting && _particleSystem.FireflyJars.IsToolActive)
                 {
                     _particleSystem.FireflyJars.CancelTool();
                 }
-                if (!_isFireflyInteracting && _particleSystem.NightCharacters.IsToolActive)
+                if (!_isCharInteracting && _particleSystem.Rain.IsCharacterInteracting)
                 {
-                    _particleSystem.NightCharacters.CancelTool();
-                    _nightCharDrag = false;
+                    _particleSystem.Rain.CancelCharacterInteract();
                 }
 
                 _particleSystem.Update(_windowManager, mouseX, mouseY, isMouseDown);
@@ -971,7 +999,8 @@ namespace BoWeather
             {
                 if (nCode >= 0 && !_isPaused && _particleSystem != null &&
                     (_particleSystem.CurrentEffect == EffectType.Snow || _particleSystem.CurrentEffect == EffectType.AutumnLeaves ||
-                     _particleSystem.CurrentEffect == EffectType.Rain || _particleSystem.CurrentEffect == EffectType.Fireflies))
+                     _particleSystem.CurrentEffect == EffectType.Rain || _particleSystem.CurrentEffect == EffectType.Fireflies ||
+                     CatManager.TotalCats > 0 || RainManager.TotalCharacters > 0))  // cat & human characters work in every weather, Sakura too
                 {
                     int msg = wParam.ToInt32();
 
@@ -1008,7 +1037,7 @@ namespace BoWeather
 
                     // Each monitor has its own overlay and SnowballManager. When a dragged snowball/snowman
                     // is carried onto another monitor, hand it over so that monitor draws and owns it.
-                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting || target._isRainInteracting || target._isFireflyInteracting))
+                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting || target._isRainInteracting || target._isFireflyInteracting || target._isCatInteracting || target._isCharInteracting))
                     {
                         OverlayForm dest = FindOverlayAt(hook.pt.x, hook.pt.y);
                         if (dest != null && dest != target && !dest.IsDisposed && TryTransferDrag(target, dest, hook.pt))
@@ -1039,6 +1068,9 @@ namespace BoWeather
                             target._isLeafInteracting = false;
                             target._isRainInteracting = false;
                             target._isFireflyInteracting = false;
+                            target._isCatInteracting = false;
+                            target._isCharInteracting = false;
+                            target._charRightDown = false;
                             _activeHookOverlay = null;
                             _hookHasActiveDrag = false;
                         }
@@ -1114,16 +1146,12 @@ namespace BoWeather
                     return true;
                 }
 
-                RainManager srcNight = src._particleSystem.NightCharacters;
-                RainManager dstNight = dst._particleSystem.NightCharacters;
-                if (src._isFireflyInteracting && src._nightCharDrag && srcNight.HasTransferableDrag && srcNight.TransferDragTo(dstNight, dstX, dstY))
+                RainManager srcChar = src._particleSystem.Rain;
+                RainManager dstChar = dst._particleSystem.Rain;
+                if (src._isCharInteracting && srcChar != null && dstChar != null && srcChar.HasTransferableCharacterDrag && srcChar.TransferCharacterDragTo(dstChar, dstX, dstY))
                 {
-                    src._isFireflyInteracting = false;
-                    src._nightCharDrag = false;
-                    src._fireflyConsumedDown = false;
-                    dst._isFireflyInteracting = true;
-                    dst._nightCharDrag = true;
-                    dst._fireflyConsumedDown = true;
+                    src._isCharInteracting = false;
+                    dst._isCharInteracting = true;
                     return true;
                 }
 
@@ -1148,6 +1176,15 @@ namespace BoWeather
                     src._rainConsumedDown = false;
                     dst._isRainInteracting = true;
                     dst._rainConsumedDown = true;
+                    return true;
+                }
+
+                CatManager srcCat = src._particleSystem.Cat;
+                CatManager dstCat = dst._particleSystem.Cat;
+                if (src._isCatInteracting && srcCat.HasTransferableDrag && srcCat.TransferDragTo(dstCat, dstX, dstY))
+                {
+                    src._isCatInteracting = false;
+                    dst._isCatInteracting = true;
                     return true;
                 }
 
@@ -1208,6 +1245,87 @@ namespace BoWeather
             {
                 owner._particleSystem.Snowballs.ShatterBall(b, owner._particleSystem.SpawnSnowPuff);
             }
+        }
+
+        private CharacterLookForm _characterPanel = null; // primary only
+
+        /// <summary>Called from the mouse hook: opens the outfit panel on the UI thread.</summary>
+        private void OpenCharacterPanel(RainCharacter c)
+        {
+            OverlayForm primary = _primaryOwner ?? this;
+            try { primary.BeginInvoke((MethodInvoker)delegate { primary.ShowCharacterPanel(c); }); } catch { }
+        }
+
+        /// <summary>The overlay and manager a character is in now, or null.</summary>
+        private OverlayForm FindCharacterOwner(RainCharacter c, out RainManager manager)
+        {
+            manager = null;
+            foreach (OverlayForm o in AllOverlays())
+            {
+                if (o._particleSystem == null) continue;
+                RainManager m = o._particleSystem.Rain;
+                if (m == null) continue;
+                lock (o._interactionLock)      // the mouse hook moves characters between monitors under this lock
+                {
+                    foreach (RainCharacter rc in m.Characters) if (rc == c) { manager = m; return o; }
+                }
+            }
+            return null;
+        }
+
+        private void SendCharacterHomeAnywhere(RainCharacter c)
+        {
+            RainManager m;
+            OverlayForm owner = FindCharacterOwner(c, out m);
+            if (owner == null || m == null) return;
+            lock (owner._interactionLock) m.SendHome(c);
+        }
+
+        /// <summary>The character's outfit was changed in the panel: swap its pictures (under its overlay's lock).</summary>
+        private void ApplyCharacterOutfit(RainCharacter c)
+        {
+            CharacterSpriteSet s = CharacterSprites.ForLook(c.Kind, c.Look, c.NightMode);
+            if (s == null) return;
+            RainManager m;
+            OverlayForm owner = FindCharacterOwner(c, out m);
+            if (owner == null) { c.Sprites = s; return; }
+            lock (owner._interactionLock) c.Sprites = s;
+        }
+
+        internal void ShowCharacterPanel(RainCharacter c)
+        {
+            if (!_isPrimary || IsDisposed || c == null || c.Leaving) return;
+            if (_characterPanel != null && !_characterPanel.IsDisposed)
+            {
+                if (_characterPanel.Character == c) { _characterPanel.Activate(); return; }
+                _characterPanel.Close();
+            }
+            RainManager mgr;
+            OverlayForm owner;
+            owner = FindCharacterOwner(c, out mgr);
+            if (owner == null) return;
+
+            bool dark = TrayManager != null ? TrayManager.IsDarkMode : true;
+            bool isId = TrayManager == null || TrayManager.CurrentLanguage == AppLanguage.Indonesian;
+            CharacterLookForm panel = new CharacterLookForm(c,
+                delegate(RainCharacter rc) { RainManager m; return FindCharacterOwner(rc, out m) != null; },
+                SendCharacterHomeAnywhere, dark, isId, ApplyCharacterOutfit);
+
+            // Beside the character, inside that monitor's working area
+            Rectangle ob = owner._cachedBounds;
+            int cx = (int)(ob.Left + c.X), cy = (int)(ob.Top + c.Y);
+            Rectangle wa = Screen.FromRectangle(ob).WorkingArea;
+            int x = cx + 50;
+            if (x + panel.Width > wa.Right) x = cx - 50 - panel.Width;
+            if (x < wa.Left) x = wa.Left + 12;
+            int y = cy - 80 - panel.Height / 2;
+            y = Math.Max(wa.Top + 12, Math.Min(wa.Bottom - panel.Height - 12, y));
+            panel.Location = new Point(x, y);
+
+            panel.FormClosed += delegate { if (_characterPanel == panel) _characterPanel = null; };
+            _characterPanel = panel;
+            panel.Show();
+            panel.Activate();
         }
 
         internal void ShowSnowmanPanel(Snowball snowman)
@@ -1375,15 +1493,6 @@ namespace BoWeather
 
                 if (tool == FireflyTool.Hand)
                 {
-                    // A character: click to wave, drag to move
-                    RainManager night = _particleSystem.NightCharacters;
-                    if (jarHit == null && night.HitCharacter(mouseX, mouseY) != null && night.BeginTool(RainTool.Hand, mouseX, mouseY, _windowManager))
-                    {
-                        _nightCharDrag = true;
-                        _isFireflyInteracting = true;
-                        _fireflyConsumedDown = true;
-                        return true;
-                    }
                     if (jarHit == null)
                     {
                         // Only the desktop: never steal clicks from apps
@@ -1414,8 +1523,7 @@ namespace BoWeather
             {
                 if (_isFireflyInteracting)
                 {
-                    if (_nightCharDrag) _particleSystem.NightCharacters.MoveTool(mouseX, mouseY, _windowManager);
-                    else jars.MoveTool(mouseX, mouseY, _windowManager);
+                    jars.MoveTool(mouseX, mouseY, _windowManager);
                 }
             }
             else if (msg == WM_LBUTTONUP)
@@ -1423,8 +1531,7 @@ namespace BoWeather
                 if (_isFireflyInteracting)
                 {
                     _isFireflyInteracting = false;
-                    if (_nightCharDrag) { _particleSystem.NightCharacters.EndTool(mouseX, mouseY, _windowManager); _nightCharDrag = false; }
-                    else jars.EndTool(mouseX, mouseY, _windowManager);
+                    jars.EndTool(mouseX, mouseY, _windowManager);
                     bool consume = _fireflyConsumedDown;
                     _fireflyConsumedDown = false;
                     return consume;
@@ -1437,13 +1544,6 @@ namespace BoWeather
                 {
                     _isRightClickInteracting = true;
                     jars.OpenOrRemoveJar(j);
-                    return true;
-                }
-                RainCharacter nc = _particleSystem.NightCharacters.HitCharacter(mouseX, mouseY);
-                if (nc != null)
-                {
-                    _isRightClickInteracting = true;
-                    _particleSystem.NightCharacters.SendHome(nc);
                     return true;
                 }
                 FireflyTool tool = FireflyTools.Current;
@@ -1475,9 +1575,8 @@ namespace BoWeather
                 IntPtr wnd = WindowFromPoint(hook.pt);
                 PlacedBucket bucketHit = rain.HitBucket(mouseX, mouseY);
 
-                RainCharacter charHit = (tool == RainTool.Hand && bucketHit == null) ? rain.HitCharacter(mouseX, mouseY) : null;
-                BusStop stopHit = (tool == RainTool.Hand && bucketHit == null && charHit == null) ? rain.HitBusStop(mouseX, mouseY) : null;
-                if (tool == RainTool.Hand && bucketHit == null && charHit == null && stopHit == null) return false;
+                BusStop stopHit = (tool == RainTool.Hand && bucketHit == null) ? rain.HitBusStop(mouseX, mouseY) : null;
+                if (tool == RainTool.Hand && bucketHit == null && stopHit == null) return false;
                 if (tool == RainTool.Umbrella) return false;
                 // Pouring and mopping start on the desktop / taskbar; a standing bucket can be grabbed anywhere
                 if (tool != RainTool.Hand && !IsDesktopOrTaskbarWindow(wnd)) return false;
@@ -1485,7 +1584,7 @@ namespace BoWeather
                 if (rain.BeginTool(tool, mouseX, mouseY, _windowManager))
                 {
                     _isRainInteracting = true;
-                    _rainConsumedDown = IsDesktopWindow(wnd) || bucketHit != null || charHit != null || stopHit != null;
+                    _rainConsumedDown = IsDesktopWindow(wnd) || bucketHit != null || stopHit != null;
                     return _rainConsumedDown;
                 }
                 return false;
@@ -1514,13 +1613,6 @@ namespace BoWeather
                     rain.EmptyOrRemoveBucket(b);
                     return true; // no desktop context menu
                 }
-                RainCharacter ch = rain.HitCharacter(mouseX, mouseY);
-                if (ch != null)
-                {
-                    _isRightClickInteracting = true;
-                    rain.SendHome(ch);
-                    return true;
-                }
                 BusStop st = rain.HitBusStop(mouseX, mouseY);
                 if (st != null)
                 {
@@ -1540,6 +1632,132 @@ namespace BoWeather
             return false;
         }
 
+        private bool _catRightDown = false;
+        private bool _charRightDown = false;
+
+        /// <summary>Human characters in any season: click = wave, drag = carry, right-click = outfit panel / go home.</summary>
+        private bool ProcessCharacterHookEvent(int msg, int mouseX, int mouseY, out bool handled)
+        {
+            handled = false;
+            RainManager rain = _particleSystem.Rain;
+            if (rain == null) return false;
+
+            if (msg == WM_MOUSEMOVE)
+            {
+                if (_isCharInteracting) { rain.MoveCharacterInteract(mouseX, mouseY); handled = true; return false; }
+            }
+            else if (msg == WM_LBUTTONUP)
+            {
+                if (_isCharInteracting)
+                {
+                    rain.EndCharacterInteract(mouseX, mouseY, _windowManager);
+                    _isCharInteracting = false;
+                    handled = true;
+                    return true;
+                }
+            }
+            else if (msg == WM_RBUTTONUP)
+            {
+                if (_charRightDown)
+                {
+                    _charRightDown = false;
+                    _isRightClickInteracting = false;
+                    handled = true;
+                    return true;
+                }
+            }
+            else if (msg == WM_LBUTTONDOWN)
+            {
+                if (IsInteracting || rain.Characters.Count == 0) return false;
+                EffectType fx = _particleSystem.CurrentEffect;
+                if ((fx == EffectType.AutumnLeaves && LeafTools.Current != LeafTool.Hand) ||
+                    (fx == EffectType.Rain && RainTools.Current != RainTool.Hand) ||
+                    (fx == EffectType.Fireflies && FireflyTools.Current != FireflyTool.Hand))
+                {
+                    return false;
+                }
+                if (fx == EffectType.Rain && rain.HitBucket(mouseX, mouseY) != null) return false;
+                if (fx == EffectType.Fireflies && _particleSystem.FireflyJars != null && _particleSystem.FireflyJars.HitJar(mouseX, mouseY) != null) return false;
+
+                if (rain.BeginCharacterInteract(mouseX, mouseY))
+                {
+                    _isCharInteracting = true;
+                    handled = true;
+                    return true;
+                }
+            }
+            else if (msg == WM_RBUTTONDOWN)
+            {
+                if (IsInteracting || rain.Characters.Count == 0) return false;
+                EffectType fx = _particleSystem.CurrentEffect;
+                if (fx == EffectType.Rain && rain.HitBucket(mouseX, mouseY) != null) return false;
+                if (fx == EffectType.Fireflies && _particleSystem.FireflyJars != null && _particleSystem.FireflyJars.HitJar(mouseX, mouseY) != null) return false;
+
+                RainCharacter ch = rain.HitCharacter(mouseX, mouseY);
+                if (ch != null)
+                {
+                    _isRightClickInteracting = true;
+                    _charRightDown = true;
+                    OpenCharacterPanel(ch);
+                    handled = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>The desktop cat: click = reaction, drag = carry, right-click = go home. handled = the event was the cat's.</summary>
+        private bool ProcessCatHookEvent(int msg, int mouseX, int mouseY, out bool handled)
+        {
+            handled = false;
+            CatManager cat = _particleSystem.Cat;
+            if (msg == WM_LBUTTONDOWN)
+            {
+                if (cat.HasCat && !IsInteracting && cat.BeginDrag(mouseX, mouseY))
+                {
+                    _isCatInteracting = true;
+                    handled = true;
+                    return true;
+                }
+            }
+            else if (msg == WM_MOUSEMOVE)
+            {
+                if (_isCatInteracting) { cat.MoveDrag(mouseX, mouseY); handled = true; return false; }
+            }
+            else if (msg == WM_LBUTTONUP)
+            {
+                if (_isCatInteracting)
+                {
+                    cat.EndDrag(mouseX, mouseY, _windowManager);
+                    _isCatInteracting = false;
+                    handled = true;
+                    return true;
+                }
+            }
+            else if (msg == WM_RBUTTONDOWN)
+            {
+                if (cat.HasCat && !IsInteracting && cat.HitTest(mouseX, mouseY))
+                {
+                    cat.SendHome();
+                    _isRightClickInteracting = true;
+                    _catRightDown = true;
+                    handled = true;
+                    return true;
+                }
+            }
+            else if (msg == WM_RBUTTONUP)
+            {
+                if (_catRightDown)
+                {
+                    _catRightDown = false;
+                    _isRightClickInteracting = false;
+                    handled = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private bool ProcessHookMouseEvent(int msg, MSLLHOOKSTRUCT hook)
         {
             Rectangle bounds = _cachedBounds;
@@ -1547,6 +1765,18 @@ namespace BoWeather
             int tbTop = _taskbarTop;
             int mouseX = hook.pt.x - bounds.Left;
             int mouseY = hook.pt.y - bounds.Top;
+
+            // The cat comes first: it is drawn on top of everything
+            bool catHandled;
+            bool catConsume = ProcessCatHookEvent(msg, mouseX, mouseY, out catHandled);
+            if (catHandled) return catConsume;
+
+            // Human characters come next, across every season
+            bool charHandled;
+            bool charConsume = ProcessCharacterHookEvent(msg, mouseX, mouseY, out charHandled);
+            if (charHandled) return charConsume;
+
+            if (_particleSystem.CurrentEffect == EffectType.Sakura) return false;   // nothing else to click in Sakura
 
             if (_particleSystem.CurrentEffect == EffectType.AutumnLeaves)
             {

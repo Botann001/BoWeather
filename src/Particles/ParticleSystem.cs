@@ -46,9 +46,9 @@ namespace BoWeather.Particles
         public FireflyJarManager FireflyJars { get { return _jarManager; } }
         private int _fireflyRespawnTimer = 0;
 
-        // The schoolgirl / schoolboy on firefly nights (no umbrella)
-        private readonly RainManager _nightCharacters = new RainManager();
-        public RainManager NightCharacters { get { return _nightCharacters; } }
+        // The desktop cat (every weather)
+        private readonly CatManager _catManager = new CatManager();
+        public CatManager Cat { get { return _catManager; } }
         private int _nightWatchTimer = 0;
 
         /// <summary>A character standing still watching: the fireflies near them answer with a flash.</summary>
@@ -57,7 +57,7 @@ namespace BoWeather.Particles
             if (++_nightWatchTimer < 50) return;
             _nightWatchTimer = 0;
             int groundY = (_taskbarTop > 100 && _taskbarTop < _screenHeight) ? _taskbarTop : _screenHeight;
-            foreach (RainCharacter c in _nightCharacters.Characters)
+            foreach (RainCharacter c in _rainManager.Characters)
             {
                 if (c.Leaving || c.State == RainCharacter.StateWalk || c.State == RainCharacter.StateHeld || c.State == RainCharacter.StateFalling) continue;
                 float hx = c.X, hy = c.Y - 120f;
@@ -100,6 +100,57 @@ namespace BoWeather.Particles
             {
                 Particle p = _particles[i];
                 if (p.Effect != EffectType.Fireflies || p.IsFadingOut || p.Alpha < 0.5f) continue;
+                float dx = p.X - x, dy = p.Y - y;
+                if (Math.Abs(dx) > rx || Math.Abs(dy) > ry) continue;
+                float d = dx * dx + dy * dy;
+                if (d < bd) { bd = d; best = p; }
+            }
+            return best;
+        }
+
+        /// <summary>Nearest falling autumn leaf within rx / ry of (x, y) for catching or perching on heads.</summary>
+        private Particle FindFallingAutumnLeaf(float x, float y, float rx, float ry)
+        {
+            Particle best = null;
+            float bd = float.MaxValue;
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                Particle p = _particles[i];
+                if (p.Effect != EffectType.AutumnLeaves || p.IsFadingOut || p.State != ParticleState.Falling || p.Alpha < 0.5f) continue;
+                float dx = p.X - x, dy = p.Y - y;
+                if (Math.Abs(dx) > rx || Math.Abs(dy) > ry) continue;
+                float d = dx * dx + dy * dy;
+                if (d < bd) { bd = d; best = p; }
+            }
+            return best;
+        }
+
+        /// <summary>Nearest falling snowflake (non-dust) within rx / ry of (x, y) for characters catching snow.</summary>
+        private Particle FindFallingSnowflake(float x, float y, float rx, float ry)
+        {
+            Particle best = null;
+            float bd = float.MaxValue;
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                Particle p = _particles[i];
+                if (p.Effect != EffectType.Snow || p.IsFadingOut || p.State != ParticleState.Falling || p.Alpha < 0.5f || p.Variant == 4) continue;
+                float dx = p.X - x, dy = p.Y - y;
+                if (Math.Abs(dx) > rx || Math.Abs(dy) > ry) continue;
+                float d = dx * dx + dy * dy;
+                if (d < bd) { bd = d; best = p; }
+            }
+            return best;
+        }
+
+        /// <summary>Nearest falling sakura petal or autumn leaf within rx / ry of (x, y) for the cat to bat.</summary>
+        private Particle FindFallingPetalOrLeaf(float x, float y, float rx, float ry)
+        {
+            Particle best = null;
+            float bd = float.MaxValue;
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                Particle p = _particles[i];
+                if ((p.Effect != EffectType.Sakura && p.Effect != EffectType.AutumnLeaves) || p.IsFadingOut || p.State != ParticleState.Falling || p.Alpha < 0.5f) continue;
                 float dx = p.X - x, dy = p.Y - y;
                 if (Math.Abs(dx) > rx || Math.Abs(dy) > ry) continue;
                 float d = dx * dx + dy * dy;
@@ -237,21 +288,19 @@ namespace BoWeather.Particles
             if (oldEffect == EffectType.AutumnLeaves) _leafManager.StartFadingAll();
             if (newEffect == EffectType.AutumnLeaves) _leafManager.StopFadingAll();
 
-            // Puddles dry up and a rainbow shows for a few seconds when the rain stops
-            if (oldEffect == EffectType.Rain) _rainManager.StartFadingAll();
-            // Jars and the net open and the fireflies fly away when the season changes
-            if (oldEffect == EffectType.Fireflies) { _jarManager.StartFadingAll(); _nightCharacters.StartFadingAll(); }
+            // Jars open and the fireflies fly away when the season changes
+            if (oldEffect == EffectType.Fireflies) _jarManager.StartFadingAll();
             if (newEffect == EffectType.Fireflies)
             {
                 _jarManager.StopFadingAll();
-                _nightCharacters.StopFadingAll();
                 CharacterSprites.PreloadAsync();
             }
             if (newEffect == EffectType.Rain)
             {
-                _rainManager.StopFadingAll();
                 CharacterSprites.PreloadAsync();   // so the Rain Tools panel opens instantly
             }
+            // Characters persist across every season; rain props fade & rainbow shows when leaving Rain
+            _rainManager.SetWeather(oldEffect, newEffect);
 
             // 3. Spawn incoming weather particles scattered across screen with smooth fade-in
             float scale = (_screenWidth * _screenHeight) / (1920f * 1080f);
@@ -312,10 +361,22 @@ namespace BoWeather.Particles
             _christmasManager = new ChristmasManager(enableChristmas);
             _jarManager.CatchFromSky = CatchFireflies;
             _jarManager.ReleaseToSky = ReleaseFirefly;
-            _nightCharacters.NightMode = true;
-            _nightCharacters.Jars = _jarManager;
-            _nightCharacters.FindFirefly = FindFreeFirefly;
+            _rainManager.Jars = _jarManager;
+            _rainManager.FindFirefly = FindFreeFirefly;
+            _rainManager.Snowballs = _snowballManager;
+            _rainManager.Christmas = _christmasManager;
+            _rainManager.Snowplow = _snowplowManager;
+            _rainManager.FindSnowflake = FindFallingSnowflake;
+            _rainManager.Leaves = _leafManager;
+            _rainManager.FindAutumnLeaf = FindFallingAutumnLeaf;
+            _rainManager.InitWeather(_currentEffect);
             _jarManager.SwirlToSky = ReleaseSwirling;
+            _catManager.Jars = _jarManager;
+            _catManager.FindFirefly = FindFreeFirefly;
+            _catManager.FindFallingPetalOrLeaf = FindFallingPetalOrLeaf;
+            _catManager.Rain = _rainManager;
+            _catManager.Snowplow = _snowplowManager;
+            _catManager.Snowballs = _snowballManager;
             RebuildParticles();
         }
 
@@ -695,11 +756,14 @@ namespace BoWeather.Particles
             {
                 _jarManager.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY);
             }
-            if (_currentEffect == EffectType.Fireflies || _nightCharacters.HasItems)
+            if (_currentEffect == EffectType.Fireflies)
             {
-                _nightCharacters.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY, false);
-                if (_currentEffect == EffectType.Fireflies) { FirefliesAnswerWatchers(); CharacterSprites.PreloadAsync(); }
+                if (_rainManager.Characters.Count > 0) FirefliesAnswerWatchers();
+                CharacterSprites.PreloadAsync();
             }
+            _catManager.CurrentEffect = _currentEffect;
+            _catManager.Update(winMgr, _screenWidth, _screenHeight, groundY, mouseX, mouseY);
+
             // Fireflies caught in jars are slowly replaced by new ones drifting in from below
             if (_currentEffect == EffectType.Fireflies && ++_fireflyRespawnTimer >= 120)
             {
@@ -1263,9 +1327,9 @@ namespace BoWeather.Particles
             }
 
             // 1.6 Rainbow, puddles, ripples and standing buckets
-            if (_currentEffect == EffectType.Rain || _rainManager.HasItems)
+            if (_currentEffect == EffectType.Rain || _rainManager.HasRainProps)
             {
-                _rainManager.Draw(g);
+                _rainManager.DrawRainProps(g);
             }
 
             // 1.7 Firefly jars standing on the taskbar / windows
@@ -1273,10 +1337,15 @@ namespace BoWeather.Particles
             {
                 _jarManager.Draw(g);
             }
-            if (_currentEffect == EffectType.Fireflies || _nightCharacters.HasItems)
+
+            // 1.75 Human characters (all seasons)
+            if (_rainManager.Characters.Count > 0)
             {
-                _nightCharacters.Draw(g);
+                _rainManager.DrawCharacters(g);
             }
+
+            // 1.8 The desktop cat
+            _catManager.Draw(g);
 
             // 2. Draw All Falling Particles across the entire screen
             for (int i = 0; i < _particles.Count; i++)
