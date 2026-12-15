@@ -98,6 +98,14 @@ namespace BoWeather.Particles
         public LeafManager Leaves;
         public Func<float, float, float, float, Particle> FindAutumnLeaf;
 
+        /// <summary>Sakura season: Hanami mat sit, sakura tree watch/photo, petal catch, fan breeze, dango.</summary>
+        public bool SakuraActive;
+        public SakuraManager Sakura;
+        public Func<float, float, float, float, Particle> FindSakuraPetal;
+
+        /// <summary>Desktop cat manager wired by ParticleSystem for all-season character-cat interactions.</summary>
+        public CatManager Cat;
+
         /// <summary>Firefly nights: the jars (also catches from / releases to the sky). Set by ParticleSystem.</summary>
         public FireflyJarManager Jars;
         /// <summary>Firefly nights: nearest free firefly within (rx, ry) of (x, y), or null. Set by ParticleSystem.</summary>
@@ -435,6 +443,9 @@ namespace BoWeather.Particles
                 ClearSnowActivity(c);
                 ClearAutumnActivity(c);
                 c.HeadLeafTimer = 0;
+                ClearSakuraActivity(c);
+                c.HeadPetalTimer = 0;
+                ClearCatActivity(c);
                 c.Window = IntPtr.Zero;
                 c.LastBucket = null;
                 c.X = Math.Max(70f, Math.Min(dstW - 70f, c.X));
@@ -463,6 +474,9 @@ namespace BoWeather.Particles
             ClearSnowActivity(c);
             ClearAutumnActivity(c);
             c.HeadLeafTimer = 0;
+            ClearSakuraActivity(c);
+            c.HeadPetalTimer = 0;
+            ClearCatActivity(c);
             c.Leaving = true;
         }
 
@@ -532,6 +546,8 @@ namespace BoWeather.Particles
             if (c.InJarAction) c.JarActCooldown = 1200;
             ClearSnowActivity(c);
             ClearAutumnActivity(c);
+            ClearSakuraActivity(c);
+            ClearCatActivity(c);
             c.State = RainCharacter.StateWave;
             c.Timer = 100;
         }
@@ -567,6 +583,7 @@ namespace BoWeather.Particles
                             {
                                 Unpair(c);
                                 LeaveShelter(c);
+                                ClearCatActivity(c);
                                 c.State = RainCharacter.StateRainbow;
                             }
                         }
@@ -593,9 +610,15 @@ namespace BoWeather.Particles
                 if (c.LeafTossCooldown > 0) c.LeafTossCooldown--;
                 if (c.SweepCooldown > 0) c.SweepCooldown--;
                 if (c.AutumnCozyCooldown > 0) c.AutumnCozyCooldown--;
+                if (c.FanCooldown > 0) c.FanCooldown--;
+                if (c.PetalCatchCooldown > 0) c.PetalCatchCooldown--;
+                if (c.SakuraBreakCooldown > 0) c.SakuraBreakCooldown--;
+                if (c.PetalTossCooldown > 0) c.PetalTossCooldown--;
+                if (c.CatCooldown > 0) c.CatCooldown--;
                 if (c.NetFlies.Count > 0 && Jars != null) Jars.AnimateNetFlies(c.NetFlies);
                 if (SnowActive && c.NightMode && !c.Leaving) UpdateCharacterBreath(c);
                 if (AutumnActive && c.NightMode && !c.Leaving) UpdateHeadLeaf(c);
+                if (SakuraActive && c.NightMode && !c.Leaving) UpdateHeadPetal(c);
                 if (c.State == RainCharacter.StateHeld) continue;
 
                 if (c.State == RainCharacter.StateFalling)
@@ -643,6 +666,8 @@ namespace BoWeather.Particles
                         LeaveShelter(c);
                         ClearSnowActivity(c);
                         ClearAutumnActivity(c);
+                        ClearSakuraActivity(c);
+                        ClearCatActivity(c);
                         c.Window = IntPtr.Zero;
                         c.State = RainCharacter.StateFalling;
                         c.PrevY = c.Y;
@@ -692,6 +717,7 @@ namespace BoWeather.Particles
                 c.Timer--;
                 if (SnowActive && c.NightMode && CheckSnowplowReaction(c, minX, maxX)) continue;
                 if (AutumnActive && c.NightMode && CheckBlowerReaction(c, minX, maxX)) continue;
+                if (SakuraActive && c.NightMode && CheckFanReaction(c)) continue;
                 if (FirefliesActive && UpdateNet(c, minX, maxX)) continue;
                 if (FirefliesActive && c.InJarAction) { UpdateJarAction(c, screenW); continue; }
                 if (SnowActive && c.State == RainCharacter.StatePlowReact) { UpdatePlowReact(c, minX, maxX); continue; }
@@ -709,6 +735,38 @@ namespace BoWeather.Particles
                 if (AutumnActive && c.State == RainCharacter.StateLeafSweep) { UpdateLeafSweep(c, minX, maxX); continue; }
                 if (AutumnActive && c.State == RainCharacter.StateYakiImo) { UpdateYakiImo(c); continue; }
                 if (AutumnActive && c.State == RainCharacter.StateHotTea) { UpdateHotTea(c); continue; }
+                if (SakuraActive && c.State == RainCharacter.StateFanBreeze) { UpdateFanBreeze(c); continue; }
+                if (SakuraActive && c.State == RainCharacter.StateHanamiSit) { UpdateHanamiSit(c); continue; }
+                if (SakuraActive && c.State == RainCharacter.StateSakuraTreeWatch) { UpdateSakuraTreeWatch(c); continue; }
+                if (SakuraActive && c.State == RainCharacter.StateSakuraPhoto) { UpdateSakuraPhoto(c); continue; }
+                if (SakuraActive && c.State == RainCharacter.StatePetalCatch) { UpdatePetalCatch(c); continue; }
+                if (SakuraActive && c.State == RainCharacter.StateHanamiDango) { UpdateHanamiDango(c); continue; }
+                if (SakuraActive && c.State == RainCharacter.StatePetalToss) { UpdatePetalToss(c, minX, maxX); continue; }
+                if (SakuraActive && c.State == RainCharacter.StateSensuWave) { UpdateSensuWave(c); continue; }
+                if (c.State == RainCharacter.StateCatPet)
+                {
+                    UpdateCatPet(c, minX, maxX);
+                    if (c.State == RainCharacter.StateCatPet && !c.CatHeading && c.CatPhase == 0 && c.NightMode &&
+                        c.Sprites != null && c.Sprites.HasCatPet && Cat != null && Cat.HasCat && !Cat.IsCatLeaving)
+                    {
+                        float desiredGap = Cat.IsCatSleeping ? 42f : 47f;
+                        float idealX = Math.Max(minX, Math.Min(maxX, Cat.CatX - c.Facing * desiredGap));
+                        MoveCharacterBy(c, (idealX - c.X) * 0.20f);
+                    }
+                    continue;
+                }
+                if (c.State == RainCharacter.StateCatFeed) { UpdateCatFeed(c, minX, maxX); continue; }
+                if (c.State == RainCharacter.StateCatPlay)
+                {
+                    UpdateCatPlay(c, minX, maxX);
+                    if (c.State == RainCharacter.StateCatPlay && !c.CatHeading && c.NightMode &&
+                        c.Sprites != null && c.Sprites.HasCatPlay && Cat != null && Cat.HasCat && !Cat.IsCatLeaving)
+                    {
+                        float idealX = Math.Max(minX, Math.Min(maxX, Cat.CatX - c.Facing * 82f));
+                        MoveCharacterBy(c, (idealX - c.X) * 0.20f);
+                    }
+                    continue;
+                }
                 if (c.InShelter)
                 {
                     UpdateShelterState(c);
@@ -738,6 +796,7 @@ namespace BoWeather.Particles
                     }
                     MoveCharacterBy(c, c.Facing * WalkSpeed);
                     if (AutumnActive && c.NightMode) RustleGroundLeaves(c);
+                    if (SakuraActive && c.NightMode) FlutterGroundPetals(c);
                     if (++c.FrameTick >= WalkFrameTicks)
                     {
                         c.FrameTick = 0;
@@ -782,6 +841,12 @@ namespace BoWeather.Particles
                     if (AutumnActive && TryStartLeafSweep(c)) continue;
                     if (AutumnActive && TryStartAutumnCozyBreak(c)) continue;
                     if (AutumnActive && TryStartLeafCatch(c)) continue;
+                    if (SakuraActive && ReactToHanamiMat(c, minX, maxX)) continue;
+                    if (SakuraActive && ReactToSakuraTree(c, minX, maxX)) continue;
+                    if (SakuraActive && TryStartPetalTossPair(c, minX, maxX)) continue;
+                    if (SakuraActive && TryStartHanamiDango(c)) continue;
+                    if (SakuraActive && TryStartPetalCatch(c)) continue;
+                    if (TryStartCatInteraction(c, minX, maxX)) continue;
 
                     if (c.Timer <= 0)
                     {
@@ -1736,6 +1801,9 @@ namespace BoWeather.Particles
                 {
                     RainCharacter c = _characters[i];
                     if ((pass == 0) == c.IsLeader) continue;
+                    // Dry-mode active petting & 4-frame nekojarashi render in DrawPostCat so hand/feather stay crisp in front of cat
+                    if (c.NightMode && c.State == RainCharacter.StateCatPet && !c.CatHeading && c.CatPhase == 0) continue;
+                    if (c.NightMode && c.State == RainCharacter.StateCatPlay && !c.CatHeading && c.Sprites != null && c.Sprites.HasCatPlay) continue;
                     CharacterFrame f = c.CurrentFrame;
                     if (f == null || c.Alpha <= 0.01f) continue;
 
@@ -1763,9 +1831,23 @@ namespace BoWeather.Particles
                         float tt = Math.Max(0f, Math.Min(1f, (26 - c.Timer) / 26f));
                         hop = -(float)Math.Sin(tt * Math.PI) * 8f;
                     }
+                    else if (c.State == RainCharacter.StatePetalToss && c.PetalTossPhase == 2)
+                    {
+                        float tt = Math.Max(0f, Math.Min(1f, (24 - c.Timer) / 24f));
+                        hop = -(float)Math.Sin(tt * Math.PI) * 8f;
+                    }
                     int x = (int)Math.Round(c.X - f.OffsetX);
                     int y = (int)Math.Round(c.Y - f.OffsetY + hop);
                     Bitmap img = CharacterLooks.ImageFor(c, f) ?? f.Image;
+
+                    if (SakuraActive && c.NightMode)
+                    {
+                        DrawCharacterSakuraHeldBehind(g, c, f, x, y);
+                    }
+                    if (c.NightMode && c.State == RainCharacter.StateCatPlay && (c.Sprites == null || !c.Sprites.HasCatPlay))
+                    {
+                        DrawCharacterCatHeldBehind(g, c, f, x, y);
+                    }
 
                     if (c.Alpha >= 0.99f)
                     {
@@ -1794,6 +1876,10 @@ namespace BoWeather.Particles
                     else if (SnowActive && c.NightMode)
                     {
                         DrawTreeLight(g, c, f, x, y);
+                    }
+                    else if (SakuraActive && c.NightMode)
+                    {
+                        DrawLanternLight(g, c, f, x, y);
                     }
 
                     // A small heart rises when clicked, and between the two when they meet
@@ -1836,10 +1922,85 @@ namespace BoWeather.Particles
                     {
                         DrawCharacterAutumnIndicators(g, c, f, x, y, hop);
                     }
+                    if (SakuraActive && c.NightMode)
+                    {
+                        DrawCharacterSakuraIndicators(g, c, f, x, y, hop);
+                    }
+                    if (c.InCatAction && !(c.State == RainCharacter.StateCatPet && !c.CatHeading && c.CatPhase == 0) &&
+                        !(c.State == RainCharacter.StateCatPlay && !c.CatHeading && c.Sprites != null && c.Sprites.HasCatPlay))
+                    {
+                        DrawCharacterCatIndicators(g, c, f, x, y, hop);
+                    }
                 }
             }
             if (SnowActive) DrawSnowFx(g);
             if (AutumnActive) DrawAutumnFx(g);
+            if (SakuraActive) DrawSakuraFx(g);
+            g.InterpolationMode = oldMode;
+        }
+
+        /// <summary>
+        /// Draws active petting and 4-frame nekojarashi characters AFTER CatManager.Draw so the character's animated
+        /// petting hand and dangling pink feather stay crisp in front of the cat while their body stays planted.
+        /// </summary>
+        public void DrawPostCat(Graphics g)
+        {
+            if (_characters.Count == 0) return;
+            InterpolationMode oldMode = g.InterpolationMode;
+
+            for (int i = 0; i < _characters.Count; i++)
+            {
+                RainCharacter c = _characters[i];
+                if (c.Alpha <= 0.01f || c.CatHeading) continue;
+
+                bool isPet = (c.State == RainCharacter.StateCatPet && c.CatPhase == 0);
+                bool isPlaySprite = (c.NightMode && c.State == RainCharacter.StateCatPlay && c.Sprites != null && c.Sprites.HasCatPlay);
+                if (!isPet && !isPlaySprite) continue;
+
+                // 1. Dry mode: draw the character firmly planted (ONLY the 4-frame sprites animate!)
+                if (c.NightMode)
+                {
+                    CharacterFrame f = c.CurrentFrame;
+                    if (f != null)
+                    {
+                        Bitmap img = CharacterLooks.ImageFor(c, f) ?? f.Image;
+                        int x = (int)Math.Round(c.X - f.OffsetX);
+                        int y = (int)Math.Round(c.Y - f.OffsetY);
+
+                        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                        if (c.Alpha >= 0.99f)
+                        {
+                            g.DrawImage(img, x, y, img.Width, img.Height);
+                        }
+                        else
+                        {
+                            using (ImageAttributes ia = new ImageAttributes())
+                            {
+                                ColorMatrix cm = new ColorMatrix();
+                                cm.Matrix33 = c.Alpha;
+                                ia.SetColorMatrix(cm);
+                                g.DrawImage(img, new Rectangle(x, y, img.Width, img.Height), 0, 0, img.Width, img.Height, GraphicsUnit.Pixel, ia);
+                            }
+                        }
+
+                        CharacterLooks.DrawHat(g, c, f, x, y, c.Alpha);
+                        if (SnowActive) DrawTreeLight(g, c, f, x, y);
+                        else if (SakuraActive) DrawLanternLight(g, c, f, x, y);
+                    }
+                }
+
+                // 2. Clean, subtle floating pink heart during petting (no distracting lines over cat's head)
+                if (isPet)
+                {
+                    float catX = (Cat != null && Cat.HasCat) ? Cat.CatX : (c.X + c.Facing * 47f);
+                    float catY = (Cat != null && Cat.HasCat) ? Cat.CatY : c.Y;
+                    float bob = (float)Math.Sin(_tick * 0.07f) * 2.5f;
+                    bool sleeping = Cat != null && Cat.IsCatSleeping;
+                    float heartY = sleeping ? (catY - 56f) : (catY - 76f);
+                    DrawHeart(g, (c.X + catX) * 0.5f + c.Facing * 6f, heartY + bob, 6.0f, 0.88f * c.Alpha);
+                }
+            }
+
             g.InterpolationMode = oldMode;
         }
         // ------------------------------------------------------------------
@@ -1852,6 +2013,7 @@ namespace BoWeather.Particles
             FirefliesActive = (weather == EffectType.Fireflies);
             SnowActive = (weather == EffectType.Snow);
             AutumnActive = (weather == EffectType.AutumnLeaves);
+            SakuraActive = (weather == EffectType.Sakura);
         }
 
         private void ClearFireflyActivity(RainCharacter c, bool fading)
@@ -1884,6 +2046,7 @@ namespace BoWeather.Particles
                 c.FrameTick = 0;
             }
             if (nightMode && (c.InShelter || c.Shelter != null)) LeaveShelter(c);
+            if (c.InCatAction) ClearCatActivity(c);
         }
 
         public void SetWeather(EffectType oldWeather, EffectType newWeather)
@@ -1892,10 +2055,12 @@ namespace BoWeather.Particles
             bool isFireflies = (newWeather == EffectType.Fireflies);
             bool isSnow = (newWeather == EffectType.Snow);
             bool isAutumn = (newWeather == EffectType.AutumnLeaves);
+            bool isSakura = (newWeather == EffectType.Sakura);
             NightMode = !isRain;
             FirefliesActive = isFireflies;
             SnowActive = isSnow;
             AutumnActive = isAutumn;
+            SakuraActive = isSakura;
 
             if (oldWeather == EffectType.Snow && !isSnow)
             {
@@ -1904,6 +2069,10 @@ namespace BoWeather.Particles
             if (oldWeather == EffectType.AutumnLeaves && !isAutumn)
             {
                 ClearAllAutumnActivity();
+            }
+            if (oldWeather == EffectType.Sakura && !isSakura)
+            {
+                ClearAllSakuraActivity();
             }
 
             if (oldWeather == EffectType.Rain && !isRain)
@@ -2075,6 +2244,8 @@ namespace BoWeather.Particles
                 if (_dragChar.InJarAction) _dragChar.JarActCooldown = 1200;
                 ClearSnowActivity(_dragChar);
                 ClearAutumnActivity(_dragChar);
+                ClearSakuraActivity(_dragChar);
+                ClearCatActivity(_dragChar);
                 if (NightMode && !_dragChar.NightMode) SyncCharacterWeather(_dragChar, true);
                 _dragChar.State = RainCharacter.StateHeld;
             }
@@ -2125,6 +2296,9 @@ namespace BoWeather.Particles
             ClearSnowActivity(c);
             ClearAutumnActivity(c);
             c.HeadLeafTimer = 0;
+            ClearSakuraActivity(c);
+            c.HeadPetalTimer = 0;
+            ClearCatActivity(c);
             c.X = dstX - c.GrabOffsetX;
             c.Y = dstY - c.GrabOffsetY;
             dst.SyncCharacterWeather(c, dst.NightMode);
@@ -2319,6 +2493,7 @@ namespace BoWeather.Particles
             UpdateCharacters(winMgr);
             UpdateSnowFx();
             UpdateAutumnFx();
+            UpdateSakuraFx();
             UpdateDrops(winMgr);
             UpdatePuddles(raining);
 

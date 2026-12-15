@@ -39,8 +39,10 @@ namespace BoWeather.Particles
 
         public SnowballManager Snowballs { get { return _snowballManager; } }
 
-        // Autumn: leaves settling on the ground, leaf piles, rake / shovel / blower
+        // Autumn & Sakura: leaves / petals settling on ground & windows, props, tools
         private readonly LeafManager _leafManager = new LeafManager();
+        private readonly SakuraManager _sakuraManager = new SakuraManager();
+        public SakuraManager Sakura { get { return _sakuraManager; } }
         private readonly FireflyRenderer _fireflies = new FireflyRenderer();
         private readonly FireflyJarManager _jarManager = new FireflyJarManager();
         public FireflyJarManager FireflyJars { get { return _jarManager; } }
@@ -117,6 +119,23 @@ namespace BoWeather.Particles
             {
                 Particle p = _particles[i];
                 if (p.Effect != EffectType.AutumnLeaves || p.IsFadingOut || p.State != ParticleState.Falling || p.Alpha < 0.5f) continue;
+                float dx = p.X - x, dy = p.Y - y;
+                if (Math.Abs(dx) > rx || Math.Abs(dy) > ry) continue;
+                float d = dx * dx + dy * dy;
+                if (d < bd) { bd = d; best = p; }
+            }
+            return best;
+        }
+
+        /// <summary>Nearest falling sakura petal within rx / ry of (x, y) for catching or perching on heads.</summary>
+        private Particle FindFallingSakuraPetal(float x, float y, float rx, float ry)
+        {
+            Particle best = null;
+            float bd = float.MaxValue;
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                Particle p = _particles[i];
+                if (p.Effect != EffectType.Sakura || p.IsFadingOut || p.State != ParticleState.Falling || p.Alpha < 0.5f) continue;
                 float dx = p.X - x, dy = p.Y - y;
                 if (Math.Abs(dx) > rx || Math.Abs(dy) > ry) continue;
                 float d = dx * dx + dy * dy;
@@ -284,9 +303,11 @@ namespace BoWeather.Particles
                 _isMeltingSnow = false;
             }
 
-            // Ground leaves and piles fade away when leaving autumn
+            // Ground leaves and sakura props fade away when leaving their season
             if (oldEffect == EffectType.AutumnLeaves) _leafManager.StartFadingAll();
             if (newEffect == EffectType.AutumnLeaves) _leafManager.StopFadingAll();
+            if (oldEffect == EffectType.Sakura) _sakuraManager.StartFadingAll();
+            if (newEffect == EffectType.Sakura) _sakuraManager.StopFadingAll();
 
             // Jars open and the fireflies fly away when the season changes
             if (oldEffect == EffectType.Fireflies) _jarManager.StartFadingAll();
@@ -369,6 +390,9 @@ namespace BoWeather.Particles
             _rainManager.FindSnowflake = FindFallingSnowflake;
             _rainManager.Leaves = _leafManager;
             _rainManager.FindAutumnLeaf = FindFallingAutumnLeaf;
+            _rainManager.Sakura = _sakuraManager;
+            _rainManager.FindSakuraPetal = FindFallingSakuraPetal;
+            _rainManager.Cat = _catManager;
             _rainManager.InitWeather(_currentEffect);
             _jarManager.SwirlToSky = ReleaseSwirling;
             _catManager.Jars = _jarManager;
@@ -377,6 +401,7 @@ namespace BoWeather.Particles
             _catManager.Rain = _rainManager;
             _catManager.Snowplow = _snowplowManager;
             _catManager.Snowballs = _snowballManager;
+            _catManager.Sakura = _sakuraManager;
             RebuildParticles();
         }
 
@@ -746,6 +771,10 @@ namespace BoWeather.Particles
             {
                 _leafManager.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY, dynamicWind);
             }
+            if (_currentEffect == EffectType.Sakura || _sakuraManager.HasItems)
+            {
+                _sakuraManager.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY, dynamicWind);
+            }
             if (_currentEffect == EffectType.Rain || _rainManager.HasItems)
             {
                 _rainManager.Update(winMgr, mouseX, mouseY, _screenWidth, _screenHeight, groundY, _currentEffect == EffectType.Rain);
@@ -778,10 +807,27 @@ namespace BoWeather.Particles
                     _particles.Add(np);
                 }
             }
+            else if (_currentEffect != EffectType.Fireflies)
+            {
+                // Replace falling weather particles consumed by character catches or head-perching
+                int target = ParticleCountFor(_currentEffect);
+                int active = 0;
+                for (int i = 0; i < _particles.Count; i++)
+                {
+                    if (_particles[i].Effect == _currentEffect && !_particles[i].IsFadingOut) active++;
+                }
+                for (int added = 0; active < target && added < 4; added++, active++)
+                {
+                    _particles.Add(CreateParticle(false, _currentEffect));
+                }
+            }
 
             float blowX, blowY;
             int blowFacing;
             bool blowing = _leafManager.TryGetBlowerCone(out blowX, out blowY, out blowFacing);
+            float fanX, fanY, fanStr;
+            int fanDir;
+            bool fanning = _sakuraManager.TryGetFanSwirl(out fanX, out fanY, out fanDir, out fanStr);
 
             for (int i = _particles.Count - 1; i >= 0; i--)
             {
@@ -905,6 +951,18 @@ namespace BoWeather.Particles
                     p.X += sway + dynamicWind;
                     p.Y += p.Vy;
 
+                    // The Sensu fan also swirls petals that are still falling
+                    if (fanning && p.Effect == EffectType.Sakura)
+                    {
+                        float fs = SakuraManager.FanStrengthAt(fanX, fanY, fanDir, p.X, p.Y);
+                        if (fs > 0f)
+                        {
+                            p.X += fanDir * fs * 7.5f * fanStr;
+                            p.Y -= fs * 3.0f;
+                            p.Angle += fanDir * fs * 14f;
+                        }
+                    }
+
                     // The leaf blower also pushes leaves that are still falling
                     if (blowing && p.Effect == EffectType.AutumnLeaves)
                     {
@@ -951,6 +1009,12 @@ namespace BoWeather.Particles
                             ResetParticle(p);
                             continue;
                         }
+                        else if (p.Effect == EffectType.Sakura && !p.IsFadingOut && _currentEffect == EffectType.Sakura)
+                        {
+                            _sakuraManager.AddOnWindow(p.X, winTop, hitHandle, hitOffsetX, p.Size, p.Angle, p.Color);
+                            ResetParticle(p);
+                            continue;
+                        }
                         else
                         {
                             p.State = ParticleState.Resting;
@@ -968,10 +1032,14 @@ namespace BoWeather.Particles
                 float floorLevel = (_taskbarTop > 100 && _taskbarTop < _screenHeight) ? _taskbarTop : (_screenHeight - 14);
                 if (p.Y > floorLevel)
                 {
-                    // Autumn leaves stay on the ground (or land on a leaf pile) instead of vanishing
+                    // Autumn leaves & sakura petals settle gently on the ground
                     if (p.Effect == EffectType.AutumnLeaves && !p.IsFadingOut && _currentEffect == EffectType.AutumnLeaves)
                     {
                         _leafManager.AddLanded(p.X, groundY, p.Size, p.Angle, p.Color);
+                    }
+                    if (p.Effect == EffectType.Sakura && !p.IsFadingOut && _currentEffect == EffectType.Sakura)
+                    {
+                        _sakuraManager.AddLanded(p.X, groundY, p.Size, p.Angle, p.Color);
                     }
                     // Rain reaching the taskbar fills the puddles
                     if (p.Effect == EffectType.Rain && rainActive && !p.IsFadingOut)
@@ -1338,6 +1406,12 @@ namespace BoWeather.Particles
                 _jarManager.Draw(g);
             }
 
+            // 1.72 Sakura trees, Hanami mats, lanterns, and resting/swirling petals (behind characters)
+            if (_currentEffect == EffectType.Sakura || _sakuraManager.HasItems)
+            {
+                _sakuraManager.Draw(g);
+            }
+
             // 1.75 Human characters (all seasons)
             if (_rainManager.Characters.Count > 0)
             {
@@ -1346,6 +1420,12 @@ namespace BoWeather.Particles
 
             // 1.8 The desktop cat
             _catManager.Draw(g);
+
+            // 1.82 Foreground petting characters & stroke effects (drawn after cat so petting hand rests on cat's head)
+            if (_rainManager.Characters.Count > 0)
+            {
+                _rainManager.DrawPostCat(g);
+            }
 
             // 2. Draw All Falling Particles across the entire screen
             for (int i = 0; i < _particles.Count; i++)
@@ -1390,6 +1470,10 @@ namespace BoWeather.Particles
             else if (_currentEffect == EffectType.Fireflies)
             {
                 _jarManager.DrawToolOverlay(g);
+            }
+            else if (_currentEffect == EffectType.Sakura)
+            {
+                _sakuraManager.DrawToolOverlay(g);
             }
         }
 

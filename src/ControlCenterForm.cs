@@ -584,11 +584,12 @@ namespace BoWeather
 
             else if (featMode == FeatureButtonMode.Sakura)
             {
-                // Sakura: the Sakura tools (for now: + Cat)
+                // Sakura: shows active Sakura tool and opens SakuraToolsForm
                 Color skBg = _isDarkMode ? Color.FromArgb(215, 130, 50, 88) : Color.FromArgb(245, 255, 226, 238);
                 Color skHover = _isDarkMode ? Color.FromArgb(255, 160, 64, 108) : Color.FromArgb(255, 255, 208, 226);
                 Color skFg = _isDarkMode ? Color.White : Color.FromArgb(255, 160, 50, 100);
-                DrawActionButton(g, _btnChristmasRect, "sakura", isId ? "Alat Sakura…" : "Sakura Tools…",
+                string skText = (isId ? "Alat: " : "Tool: ") + SakuraToolsForm.ToolName(SakuraTools.Current, isId);
+                DrawActionButton(g, _btnChristmasRect, "sakura", skText,
                     skBg, skFg, _hoveredBtn == 4 ? skHover : skBg, false);
             }
 
@@ -1072,7 +1073,29 @@ namespace BoWeather
         public void OpenSakuraTools()
         {
             bool isId = (_trayManager != null && _trayManager.CurrentLanguage == AppLanguage.Indonesian);
-            using (SakuraToolsForm form = new SakuraToolsForm(_isDarkMode, isId))
+            SakuraManager sakura = _overlay.Particles.Sakura;
+            using (SakuraToolsForm form = new SakuraToolsForm(_isDarkMode, isId,
+                delegate { return sakura.TreeCount; },
+                delegate
+                {
+                    bool added = false;
+                    _overlay.RunLocked(delegate { added = sakura.AddTree(-1f); });
+                    return added;
+                },
+                delegate { return sakura.MatCount; },
+                delegate
+                {
+                    bool added = false;
+                    _overlay.RunLocked(delegate { added = sakura.AddMat(-1f); });
+                    return added;
+                },
+                delegate { return sakura.LanternCount; },
+                delegate
+                {
+                    bool added = false;
+                    _overlay.RunLocked(delegate { added = sakura.AddLantern(-1f); });
+                    return added;
+                }))
             {
                 form.ShowDialog();
             }

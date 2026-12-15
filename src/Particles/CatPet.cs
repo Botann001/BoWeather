@@ -346,6 +346,7 @@ namespace BoWeather.Particles
         public const int StWalk = 0, StSit = 1, StGroom = 2, StStretch = 3, StSleep = 4, StReact = 5, StHeld = 6, StFalling = 7;
         public const int StStalk = 8, StChase = 9, StNosePerch = 10, StWatchJar = 11, StSeekShelter = 12;
         public const int StJumpPrep = 13, StJump = 14, StJumpLand = 15;
+        public const int StSocial = 16, StFollowChar = 17;
 
         private static readonly string[] GroomSeq =
         {
@@ -361,6 +362,7 @@ namespace BoWeather.Particles
         public RainManager Rain;
         public SnowplowManager Snowplow;
         public SnowballManager Snowballs;
+        public SakuraManager Sakura;
 
         private class Cat
         {
@@ -393,6 +395,13 @@ namespace BoWeather.Particles
             public IntPtr JumpIgnoreWin = IntPtr.Zero;
             public float LandSquash;           // 0..1 soft landing cushion
             public int GroomTick;              // drives rhythmic paw-licking strokes & paw switching
+            public RainCharacter SocialChar;   // character currently petting, feeding, or playing with the cat
+            public int SocialMode;             // 0 = petted, 1 = treat bowl, 2 = teaser wand
+            public int SocialTick;
+            public float SocialTargetX;        // focus X (bowl or lure position)
+            public RainCharacter FollowChar;   // character the cat is tagging along behind / sheltering under
+            public int FollowCooldown;
+            public int GreetCharCooldown;
         }
 
         private readonly Random _rand = new Random();
@@ -409,8 +418,108 @@ namespace BoWeather.Particles
         public int State { get { return _cat != null ? _cat.State : -1; } }
         public float CatX { get { return _cat != null ? _cat.X : 0f; } }
         public float CatY { get { return _cat != null ? _cat.Y : 0f; } }
+        public IntPtr CatWindow { get { return _cat != null ? _cat.Window : IntPtr.Zero; } }
+        public int CatFacing { get { return _cat != null ? _cat.Facing : 1; } }
+        public bool IsCatLeaving { get { return _cat == null || _cat.Leaving; } }
+        public bool IsCatSleeping { get { return _cat != null && _cat.State == StSleep && !_cat.Leaving; } }
+        public int SocialMode { get { return _cat != null ? _cat.SocialMode : -1; } }
+        public RainCharacter SocialPartner { get { return _cat != null ? _cat.SocialChar : null; } }
+        public RainCharacter FollowPartner { get { return _cat != null ? _cat.FollowChar : null; } }
+        public bool IsCatAvailableForInteraction
+        {
+            get
+            {
+                Cat c = _cat;
+                if (c == null || c.Leaving || c.Entering || _down || _dragging) return false;
+                return c.State == StWalk || c.State == StSit || c.State == StGroom || c.State == StStretch ||
+                       c.State == StSleep || c.State == StFollowChar;
+            }
+        }
         public string CurrentPose { get { return _cat != null ? _cat.Pose : null; } }
         public IList<CatFx> Effects { get { return _fx.AsReadOnly(); } }
+
+        /// <summary>Starts a coordinated interaction between a character and the cat (0=pet, 1=treat, 2=teaser).</summary>
+        public bool BeginCharacterInteraction(RainCharacter ch, int mode, float focusX)
+        {
+            Cat c = _cat;
+            if (c == null || ch == null || c.Leaving || c.Entering || _down || _dragging) return false;
+            if (c.Window != ch.Window) return false;
+            if (c.SocialChar != null && c.SocialChar != ch) return false;
+            if (c.State == StHeld || c.State == StFalling || c.State == StJumpPrep || c.State == StJump || c.State == StJumpLand) return false;
+
+            // Gentle petting while asleep: keep the cat peacefully napping!
+            if (c.State == StSleep && mode == 0)
+            {
+                c.SocialChar = ch;
+                c.SocialMode = 0;
+                c.SocialTick = 0;
+                c.SocialTargetX = focusX;
+                c.FollowChar = null;
+                AddFx("heart", c.X, c.Y - 46f);
+                return true;
+            }
+
+            if (c.State == StSleep) return false;
+
+            ReleasePerchedFly(c);
+            ClearTargets(c);
+            c.LookingAtCursor = false;
+            c.SocialChar = ch;
+            c.SocialMode = mode;
+            c.SocialTick = 0;
+            c.SocialTargetX = focusX;
+            c.State = StSocial;
+            c.Timer = 280;
+            c.AwakeFrames = Math.Min(c.AwakeFrames, 1200);
+            c.Facing = (ch.X >= c.X) ? 1 : -1;
+
+            CatSprites s = Sprites;
+            if (mode == 0)
+            {
+                c.Pose = "react_happy";
+                AddFx("heart", c.X, c.Y - 56f);
+            }
+            else if (mode == 1)
+            {
+                float d = Math.Abs(focusX - c.X);
+                c.Pose = d > 28f ? "walk" : (s != null && s.Has("groom_1") ? "groom_1" : "react_happy");
+                c.Facing = (focusX >= c.X) ? 1 : -1;
+                AddFx("note", c.X + c.Facing * 10f, c.Y - 56f);
+            }
+            else
+            {
+                c.Pose = (s != null && s.Has("pounce")) ? "pounce" : "react_paw";
+                AddFx("exclaim", c.X + c.Facing * 12f, c.Y - 58f);
+            }
+            return true;
+        }
+
+        /// <summary>Keeps an active character-cat interaction synchronized while the character stays engaged.</summary>
+        public void KeepCharacterInteraction(RainCharacter ch, int mode, float focusX)
+        {
+            Cat c = _cat;
+            if (c == null || ch == null || c.SocialChar != ch) return;
+            c.SocialMode = mode;
+            c.SocialTargetX = focusX;
+            if (c.State == StSocial && c.Timer < 60) c.Timer = 60;
+        }
+
+        /// <summary>Ends a character-cat interaction gracefully.</summary>
+        public void EndCharacterInteraction(RainCharacter ch, bool happyEnd)
+        {
+            Cat c = _cat;
+            if (c == null || ch == null || c.SocialChar != ch) return;
+            c.SocialChar = null;
+            if (c.State == StSocial)
+            {
+                c.State = StSit;
+                c.Pose = happyEnd ? "react_happy" : "idle_1";
+                c.Timer = happyEnd ? 95 : 110;
+                c.ActionCooldown = 220;
+                c.FollowCooldown = 180;
+                if (happyEnd) AddFx("heart", c.X, c.Y - 56f);
+            }
+        }
 
         private CatSprites Sprites { get { return CatSprites.Get(); } }
 
@@ -454,6 +563,8 @@ namespace BoWeather.Particles
             if (c == null) return;
             c.TargetFly = null;
             c.TargetJar = null;
+            c.SocialChar = null;
+            c.FollowChar = null;
         }
 
         /// <summary>Right-click: the cat goes home (walks off and fades).</summary>
@@ -478,7 +589,8 @@ namespace BoWeather.Particles
                 Cat c = _cat;
                 CatSprites s = Sprites;
                 if (c == null || s == null) return null;
-                bool isWalkingSprite = c.State == StWalk || (c.State == StChase && c.Pose == "walk") || c.State == StSeekShelter || (c.State == StWatchJar && c.Pose == "walk");
+                bool isWalkingSprite = c.State == StWalk || (c.State == StChase && c.Pose == "walk") || c.State == StSeekShelter ||
+                    (c.State == StWatchJar && c.Pose == "walk") || (c.State == StSocial && c.Pose == "walk") || (c.State == StFollowChar && c.Pose == "walk");
                 if (isWalkingSprite)
                 {
                     CharacterFrame[] arr = c.Facing > 0 ? s.WalkRight : s.WalkLeft;
@@ -563,6 +675,7 @@ namespace BoWeather.Particles
         {
             if (dst == null || dst == this || _cat == null || !_dragging || dst._cat != null) return false;
             Cat c = _cat;
+            ClearTargets(c);
             _cat = null;
             _down = _dragging = false;
             c.X = dstX - c.GrabOffsetX;
@@ -795,7 +908,7 @@ namespace BoWeather.Particles
         private void UpdateLookAtCursor(Cat c, int mouseX, int mouseY)
         {
             if (c == null || c.Leaving || c.Entering) return;
-            if (c.State == StHeld || c.State == StFalling || c.State == StSleep || c.State == StReact || c.State == StJumpPrep || c.State == StJump || c.State == StJumpLand)
+            if (c.State == StHeld || c.State == StFalling || c.State == StSleep || c.State == StReact || c.State == StJumpPrep || c.State == StJump || c.State == StJumpLand || c.State == StSocial || c.State == StFollowChar)
             {
                 c.LookingAtCursor = false;
                 return;
@@ -853,6 +966,9 @@ namespace BoWeather.Particles
         {
             if (c == null || c.Leaving || c.Entering || c.LookingAtCursor || c.State == StJumpPrep || c.State == StJump || c.State == StJumpLand) return;
             if (c.ActionCooldown > 0) c.ActionCooldown--;
+            if (c.FollowCooldown > 0) c.FollowCooldown--;
+            if (c.GreetCharCooldown > 0) c.GreetCharCooldown--;
+            if (c.State == StSocial) return;
 
             // Rain shelter check runs EVEN while sleeping/grooming so moving a bus stop immediately wakes the cat
             if (CurrentEffect == EffectType.Rain && Rain != null)
@@ -954,6 +1070,9 @@ namespace BoWeather.Particles
             if (c.ActionCooldown > 0) return;
             if (c.State != StWalk && c.State != StSit) return;
 
+            // Character interactions (all 5 seasons): passing greeting & tagging along / sharing umbrella in rain
+            if (TryCharacterWorldInteractions(c, s, minX, maxX)) return;
+
             if (CurrentEffect == EffectType.Fireflies)
             {
                 // 1. Firefly hovering down near the cat's nose while sitting
@@ -1039,6 +1158,36 @@ namespace BoWeather.Particles
             }
             else if ((CurrentEffect == EffectType.Sakura || CurrentEffect == EffectType.AutumnLeaves) && FindFallingPetalOrLeaf != null)
             {
+                if (CurrentEffect == EffectType.Sakura && Sakura != null)
+                {
+                    float fx, fy, fstr;
+                    int fdir;
+                    if (Sakura.TryGetFanSwirl(out fx, out fy, out fdir, out fstr) &&
+                        SakuraManager.FanStrengthAt(fx, fy, fdir, c.X, c.Y - 26f) > 0.2f && c.ActionCooldown <= 0)
+                    {
+                        AddFx("note", c.X, c.Y - 48f);
+                        c.ActionCooldown = 90;
+                        if (c.State == StSit) { c.Pose = "react_happy"; c.Timer = 45; }
+                        return;
+                    }
+                    if (c.Window == IntPtr.Zero && c.State == StWalk && c.ActionCooldown <= 0)
+                    {
+                        IList<HanamiMat> mats = Sakura.Mats;
+                        for (int i = 0; i < mats.Count; i++)
+                        {
+                            HanamiMat m = mats[i];
+                            if (Math.Abs(m.X - c.X) < m.Width * 0.45f && _rand.Next(0, 100) < 35)
+                            {
+                                c.State = StSleep;
+                                c.Pose = s.Has("sleep_curl") ? "sleep_curl" : "sleep_side";
+                                c.Timer = 280 + _rand.Next(0, 180);
+                                c.ActionCooldown = 500;
+                                AddFx("heart", c.X, c.Y - 46f);
+                                return;
+                            }
+                        }
+                    }
+                }
                 // Playfully bat a falling sakura petal or autumn leaf right near the cat's nose
                 Particle leaf = FindFallingPetalOrLeaf(c.X, c.Y - 46f, 46f, 30f);
                 if (leaf != null)
@@ -1053,6 +1202,67 @@ namespace BoWeather.Particles
                     return;
                 }
             }
+        }
+
+        private bool TryCharacterWorldInteractions(Cat c, CatSprites s, float minX, float maxX)
+        {
+            if (Rain == null) return false;
+            IList<RainCharacter> chars = Rain.Characters;
+            if (chars == null || chars.Count == 0) return false;
+
+            // 1. Passing greeting: when sitting and a character walks right past, turn and greet with a friendly paw!
+            if (c.State == StSit && c.GreetCharCooldown <= 0)
+            {
+                for (int i = 0; i < chars.Count; i++)
+                {
+                    RainCharacter ch = chars[i];
+                    if (ch.Leaving || ch.Window != c.Window || ch.State != RainCharacter.StateWalk) continue;
+                    float dx = ch.X - c.X;
+                    if (Math.Abs(dx) < 68f && Math.Abs(dx) > 12f)
+                    {
+                        c.Facing = dx >= 0f ? 1 : -1;
+                        c.Pose = (s.Has("wave_paw") && _rand.Next(0, 100) < 60) ? "wave_paw" : "sit_look_side";
+                        c.Timer = Math.Max(c.Timer, 72);
+                        c.GreetCharCooldown = 280 + _rand.Next(0, 160);
+                        AddFx(_rand.Next(0, 2) == 0 ? "note" : "paw", c.X + c.Facing * 12f, c.Y - 56f);
+                        return true;
+                    }
+                }
+            }
+
+            // 2. Tagging along behind a walking character (especially eager in Rain to shelter under their umbrella!)
+            if (c.FollowCooldown <= 0)
+            {
+                bool eagerRain = (CurrentEffect == EffectType.Rain && !c.WasUnderShelter);
+                int chance = eagerRain ? 8 : 2;
+                if (_rand.Next(0, 100) < chance)
+                {
+                    RainCharacter best = null;
+                    float bestD = eagerRain ? 260f : 200f;
+                    for (int i = 0; i < chars.Count; i++)
+                    {
+                        RainCharacter ch = chars[i];
+                        if (ch.Leaving || ch.Window != c.Window || ch.InCatAction) continue;
+                        if (ch.State != RainCharacter.StateWalk && ch.State != RainCharacter.StatePairStand) continue;
+                        if (ch.X < minX || ch.X > maxX) continue;
+                        float d = Math.Abs(ch.X - c.X);
+                        if (d >= 36f && d < bestD) { bestD = d; best = ch; }
+                    }
+                    if (best != null)
+                    {
+                        c.State = StFollowChar;
+                        c.FollowChar = best;
+                        c.Pose = "walk";
+                        c.Facing = best.X >= c.X ? 1 : -1;
+                        c.Timer = eagerRain ? (420 + _rand.Next(0, 240)) : (320 + _rand.Next(0, 200));
+                        c.FollowCooldown = 540 + _rand.Next(0, 320);
+                        c.ActionCooldown = 140;
+                        AddFx(eagerRain ? "heart" : "note", c.X, c.Y - 56f);
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         public void Update(WindowManager winMgr, int screenW, int screenH, int floorY, int mouseX = -9999, int mouseY = -9999)
@@ -1185,6 +1395,7 @@ namespace BoWeather.Particles
                 }
                 else
                 {
+                    ClearTargets(c);
                     c.Window = IntPtr.Zero;                  // window closed or minimised: falls
                     c.State = StFalling; c.PrevY = c.Y; c.Vy = 0f;
                     return;
@@ -1277,6 +1488,7 @@ namespace BoWeather.Particles
                     }
                     if (c.Timer <= 0)
                     {
+                        c.SocialChar = null;
                         c.AwakeFrames = 0;
                         c.State = StStretch; c.Pose = "stretch"; c.Timer = 110;   // wakes up with a stretch
                     }
@@ -1447,6 +1659,123 @@ namespace BoWeather.Particles
                     else { c.State = StSit; c.Pose = "idle_1"; c.Timer = 150; }
                     break;
                 }
+                case StSocial:
+                {
+                    RainCharacter ch = c.SocialChar;
+                    if (ch == null || ch.Leaving || ch.Window != c.Window || !ch.InCatAction || c.Timer <= 0)
+                    {
+                        c.SocialChar = null;
+                        c.State = StSit;
+                        c.Pose = "idle_1";
+                        c.Timer = 110;
+                        c.ActionCooldown = 200;
+                        break;
+                    }
+                    c.SocialTick++;
+                    if (c.SocialMode == 0)
+                    {
+                        // Being petted affectionately: stay seated upright so the character's hand rests cleanly on the cat's head!
+                        if (Math.Abs(ch.X - c.X) > 6f) c.Facing = ch.X >= c.X ? 1 : -1;
+                        if (c.SocialTick < 12 && ch.CatPetFrameIndex == 0)
+                            c.Pose = s.Has("sit_front") ? "sit_front" : "idle_1";
+                        else
+                            c.Pose = "react_happy";
+                        if (c.SocialTick % 62 == 20)
+                            AddFx(c.SocialTick % 124 == 20 ? "heart" : "note", c.X + (float)(_rand.NextDouble() - 0.5) * 12f, c.Y - 58f);
+                    }
+                    else if (c.SocialMode == 1)
+                    {
+                        // Approaching and eating from the fish treat bowl
+                        float desiredX = Math.Max(minX, Math.Min(maxX, c.SocialTargetX + (c.X >= c.SocialTargetX ? 28f : -28f)));
+                        float dxBowl = desiredX - c.X;
+                        if (c.Pose == "walk")
+                        {
+                            if (Math.Abs(dxBowl) > 5f)
+                            {
+                                c.Facing = dxBowl >= 0f ? 1 : -1;
+                                float nx = c.X + c.Facing * 1.15f;
+                                if (nx >= minX && nx <= maxX) AdvanceWalk(c, s, 1.15f);
+                                else c.Pose = s.Has("groom_1") ? "groom_1" : "react_happy";
+                            }
+                            else
+                            {
+                                c.Facing = c.SocialTargetX >= c.X ? 1 : -1;
+                                c.Pose = s.Has("groom_1") ? "groom_1" : "react_happy";
+                            }
+                        }
+                        else
+                        {
+                            c.Facing = c.SocialTargetX >= c.X ? 1 : -1;
+                            int cycle = (c.SocialTick / 26) % 4;
+                            if (cycle == 0 || cycle == 2) c.Pose = s.Has("groom_2") ? "groom_2" : "react_happy";
+                            else if (cycle == 1) c.Pose = s.Has("groom_1") ? "groom_1" : "sit_tilt";
+                            else c.Pose = "react_happy";
+                            if (c.SocialTick % 64 == 24)
+                                AddFx(c.SocialTick % 128 == 24 ? "heart" : "note", c.X + c.Facing * 8f, c.Y - 54f);
+                        }
+                    }
+                    else
+                    {
+                        // Playing with the nekojarashi cat teaser wand: synced directly to character's 4-frame wand motion!
+                        float dxLook = ch.X - c.X;
+                        if (Math.Abs(dxLook) > 4f) c.Facing = dxLook >= 0f ? 1 : -1;
+                        int pf = ch.CatPlayFrameIndex;
+                        string prevPose = c.Pose;
+                        if (pf == 0) c.Pose = s.Has("pounce") ? "pounce" : "sit_tilt";
+                        else if (pf == 1) c.Pose = "react_paw";
+                        else if (pf == 2) c.Pose = s.Has("jump_2") ? "jump_2" : "react_paw";
+                        else c.Pose = s.Has("wave_paw") ? "wave_paw" : "react_paw";
+
+                        if (pf == 2 && prevPose != c.Pose)
+                        {
+                            AddFx(_rand.Next(0, 2) == 0 ? "paw" : "note", c.X + c.Facing * 14f, c.Y - 72f);
+                        }
+                        else if (pf == 1 && prevPose == "jump_2")
+                        {
+                            c.LandSquash = 0.60f;
+                        }
+                        else if (pf == 3 && prevPose != c.Pose)
+                        {
+                            AddFx("paw", c.X + c.Facing * 14f, c.Y - 56f);
+                        }
+                    }
+                    break;
+                }
+                case StFollowChar:
+                {
+                    RainCharacter ch = c.FollowChar;
+                    if (ch == null || ch.Leaving || ch.Window != c.Window || ch.InCatAction ||
+                        ch.State == RainCharacter.StateHeld || ch.State == RainCharacter.StateFalling || c.Timer <= 0)
+                    {
+                        c.FollowChar = null;
+                        c.State = StSit;
+                        c.Pose = "idle_1";
+                        c.Timer = 110 + _rand.Next(0, 80);
+                        break;
+                    }
+                    bool underUmbrella = (CurrentEffect == EffectType.Rain && !ch.NightMode);
+                    float desiredX = underUmbrella
+                        ? (ch.X + ch.Facing * 16f)
+                        : (ch.X - ch.Facing * 44f);
+                    desiredX = Math.Max(minX, Math.Min(maxX, desiredX));
+                    float fdx = desiredX - c.X;
+                    if (Math.Abs(fdx) > 10f)
+                    {
+                        c.Pose = "walk";
+                        c.Facing = fdx >= 0f ? 1 : -1;
+                        float spd = Math.Min(1.38f, Math.Max(0.85f, Math.Abs(fdx) * 0.045f));
+                        float nx = c.X + c.Facing * spd;
+                        if (nx >= minX && nx <= maxX) AdvanceWalk(c, s, spd);
+                    }
+                    else
+                    {
+                        c.Facing = ch.X >= c.X ? 1 : -1;
+                        if (Math.Abs(ch.X - c.X) < 10f) c.Facing = ch.Facing;
+                        c.Pose = underUmbrella ? "sit_front" : (s.Has("sit_look_side") ? "sit_look_side" : "idle_1");
+                        if (underUmbrella && c.Timer % 110 == 40) AddFx("heart", c.X, c.Y - 54f);
+                    }
+                    break;
+                }
             }
         }
 
@@ -1487,11 +1816,19 @@ namespace BoWeather.Particles
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 float a = Math.Max(0f, Math.Min(1f, c.Alpha));
 
-                // Soft shadow on the ground (shrinks & fades dynamically while jumping!)
+                // Playful mid-air hop height when leaping for the raised nekojarashi feather (frame 2 / play 3)
+                float playAirH = 0f;
+                if (c.State == StSocial && c.SocialMode == 2 && c.SocialChar != null && !c.SocialChar.CatHeading && c.SocialChar.CatPlayFrameIndex == 2)
+                {
+                    float hopT = c.SocialChar.CatPlayFrameProgress;
+                    playAirH = (float)Math.Sin(hopT * Math.PI) * 26f;
+                }
+
+                // Soft shadow on the ground (shrinks & fades dynamically while jumping or leaping for nekojarashi!)
                 if (c.State != StHeld && c.State != StFalling)
                 {
                     float shadowY = (c.State == StJump) ? c.JumpGroundY : c.Y;
-                    float airH = (c.State == StJump) ? Math.Max(0f, c.JumpGroundY - c.Y) : 0f;
+                    float airH = (c.State == StJump) ? Math.Max(0f, c.JumpGroundY - c.Y) : playAirH;
                     float heightFactor = Math.Max(0.28f, 1f - airH / 180f);
                     float sw = f.Image.Width * 0.72f * heightFactor;
                     int shadowA = (int)(70f * a * heightFactor);
@@ -1506,7 +1843,25 @@ namespace BoWeather.Particles
 
                 float sx = 1f, sy = 1f;
                 float bodyTilt = 0f;
-                if (c.State == StSleep) sy = 1f + (float)Math.Sin(_tick * 0.05f) * 0.025f;        // breathing
+                if (c.State == StSleep)
+                {
+                    sy = 1f + (float)Math.Sin(_tick * 0.05f) * 0.025f;        // breathing
+                    if (c.SocialChar != null && c.SocialChar.State == RainCharacter.StateCatPet && !c.SocialChar.CatHeading && c.SocialChar.CatPhase == 0)
+                    {
+                        int pf = c.SocialChar.CatPetFrameIndex;
+                        float pSleep = pf == 2 ? 1f : ((pf == 1 || pf == 3) ? 0.5f : 0f);
+                        sy -= pSleep * 0.018f;
+                        sx += pSleep * 0.012f;
+                    }
+                }
+                else if (c.State == StSocial && c.SocialMode == 0 && c.SocialChar != null && !c.SocialChar.CatHeading && c.SocialChar.CatPhase == 0)
+                {
+                    // Gentle, natural head-pat cushion synced to the 4-frame hand animation (no exaggerated wobble)
+                    int pf = c.SocialChar.CatPetFrameIndex;
+                    float petPress = pf == 2 ? 1f : ((pf == 1 || pf == 3) ? 0.45f : 0f);
+                    sy = 1f - petPress * 0.032f;
+                    sx = 1f + petPress * 0.022f;
+                }
                 else if (c.State == StGroom && (c.Pose == "groom" || c.Pose == "groom_3" || c.Pose == "groom_4"))
                 {
                     // Gentle rhythmic bob while licking paw / wiping cheek
@@ -1517,6 +1872,28 @@ namespace BoWeather.Particles
                     bodyTilt = c.Facing * lick * (c.Pose == "groom" ? 4.2f : 1.6f);
                 }
                 else if (c.State == StStalk && (c.Pose == "pounce" || c.Pose == "jump_1")) sx = 1f + (float)Math.Sin(_tick * 0.45f) * 0.018f;  // pre-pounce wiggle
+                else if (c.State == StSocial && c.SocialMode == 1 && c.Pose != "walk")
+                {
+                    float munch = (float)Math.Sin(c.SocialTick * 0.34f);
+                    sy = 1f - munch * 0.028f;
+                    sx = 1f + munch * 0.018f;
+                    bodyTilt = c.Facing * munch * 2.4f;
+                }
+                else if (c.State == StSocial && c.SocialMode == 2)
+                {
+                    if (playAirH > 1f)
+                    {
+                        sx = 0.96f;
+                        sy = 1.05f;
+                        bodyTilt = -5.5f * c.Facing;
+                    }
+                    else if (c.Pose == "pounce")
+                    {
+                        float wiggle = (float)Math.Sin(c.SocialTick * 0.48f);
+                        sx = 1f + wiggle * 0.022f;
+                        sy = 1f - wiggle * 0.018f;
+                    }
+                }
                 else if (c.State == StJumpPrep)
                 {
                     sx = 1.04f;
@@ -1546,7 +1923,7 @@ namespace BoWeather.Particles
                     sy *= 1f - 0.10f * c.LandSquash;
                 }
 
-                g.TranslateTransform(c.X, c.Y);
+                g.TranslateTransform(c.X, c.Y - playAirH);
                 if (c.State == StHeld || c.State == StFalling)
                 {
                     // Pivot at the scruff

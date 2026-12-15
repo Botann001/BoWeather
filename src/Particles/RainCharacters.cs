@@ -32,9 +32,15 @@ namespace BoWeather.Particles
         public object LookInfo;
         public Dictionary<string, Bitmap> LookCache;
 
-        // Light from a firefly jar or Christmas tree falling on the character (built on first use): [0] = left, [1] = right
+        // Light from a firefly jar, Christmas tree, or sakura lantern falling on character: [0] = left, [1] = right
         public Bitmap[] JarLit;
         public Bitmap[] TreeLit;
+        public Bitmap[] LanternLit;
+
+        // Cached raised waving palm anchor inside Image (for handheld Sakura Sensu fan & Hanami dango)
+        public int WaveHandState;   // 0=unchecked, 1=found, -1=none
+        public float WaveHandX, WaveHandY;
+        public int WaveHandSide;    // -1=left of sprite center, +1=right
     }
 
     public class CharacterSpriteSet
@@ -121,6 +127,14 @@ namespace BoWeather.Particles
         public bool HasYakiImo;
         public CharacterFrame HotTeaRight, HotTeaLeft;
         public bool HasHotTea;
+
+        // Crouching-petting 4-frame sequence (cat_pet_1..4, reaches hand gently onto cat's head; falls back to cat_pet / JarOpen)
+        public CharacterFrame[] CatPetRight, CatPetLeft;
+        public bool HasCatPet;
+
+        // Nekojarashi cat-teaser 4-frame sequence (cat_play_1..4, wooden wand + string + pink feather)
+        public CharacterFrame[] CatPlayRight, CatPlayLeft;
+        public bool HasCatPlay;
     }
     /// <summary>
     /// Loads the rain characters from assets/characters/&lt;kind&gt;/ (walk_right_1..6, idle, look_back,
@@ -598,6 +612,95 @@ namespace BoWeather.Particles
         }
 
         /// <summary>
+        /// Locates and caches the raised waving palm center inside a wave_noumbrella frame's display image
+        /// so handheld props (Sensu fan, Hanami dango) tuck cleanly behind the raised open hand.
+        /// </summary>
+        public static bool TryGetWaveHand(CharacterFrame f, out float hx, out float hy, out int side)
+        {
+            hx = hy = 0f;
+            side = -1;
+            if (f == null || f.Image == null) return false;
+            if (f.WaveHandState != 0)
+            {
+                if (f.WaveHandState < 0) return false;
+                hx = f.WaveHandX; hy = f.WaveHandY; side = f.WaveHandSide;
+                return true;
+            }
+            int w = f.Image.Width, h = f.Image.Height;
+            int[] px = new int[w * h];
+            using (Bitmap copy = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(copy)) g.DrawImageUnscaled(f.Image, 0, 0);
+                BitmapData d = copy.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(d.Scan0, px, 0, px.Length);
+                copy.UnlockBits(d);
+            }
+            int top = h, bot = -1;
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * w;
+                for (int x = 0; x < w; x++)
+                {
+                    if (((px[row + x] >> 24) & 255) > 30)
+                    {
+                        if (y < top) top = y;
+                        if (y > bot) bot = y;
+                        break;
+                    }
+                }
+            }
+            int bh = bot - top + 1;
+            if (bh < 24) { f.WaveHandState = -1; return false; }
+
+            int ya = top + (int)(bh * 0.14f);
+            int yb = Math.Min(h - 1, top + (int)(bh * 0.44f));
+            int minX = w, maxX = -1;
+            for (int y = ya; y <= yb; y++)
+            {
+                int row = y * w;
+                for (int x = 0; x < w; x++)
+                {
+                    if (((px[row + x] >> 24) & 255) > 140)
+                    {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                    }
+                }
+            }
+            if (minX > maxX) { f.WaveHandState = -1; return false; }
+
+            int handSide = (f.OffsetX - minX >= maxX - f.OffsetX) ? -1 : 1;
+            int sx = 0, sy = 0, sn = 0;
+            int ox = 0, oy = 0, on = 0;
+            for (int y = ya; y <= yb; y++)
+            {
+                int row = y * w;
+                int x0 = handSide < 0 ? minX : Math.Max(0, maxX - 11);
+                int x1 = handSide < 0 ? Math.Min(w - 1, minX + 11) : maxX;
+                for (int x = x0; x <= x1; x++)
+                {
+                    int c = px[row + x];
+                    if (((c >> 24) & 255) <= 140) continue;
+                    int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                    ox += x; oy += y; on++;
+                    if (r > 180 && g > 140 && b > 115 && r - b >= 12)
+                    {
+                        sx += x; sy += y; sn++;
+                    }
+                }
+            }
+            if (on == 0) { f.WaveHandState = -1; return false; }
+            float avgX = sn >= 4 ? (sx / (float)sn) : (ox / (float)on);
+            float avgY = sn >= 4 ? (sy / (float)sn) : (oy / (float)on);
+            f.WaveHandX = avgX - handSide * 1.0f;
+            f.WaveHandY = avgY + 2.0f;
+            f.WaveHandSide = handSide;
+            f.WaveHandState = 1;
+            hx = f.WaveHandX; hy = f.WaveHandY; side = f.WaveHandSide;
+            return true;
+        }
+
+        /// <summary>
         /// Warm golden-amber light a lit Christmas tree casts onto a nearby character's silhouette.
         /// side: -1 = tree on the left, +1 = on the right. Built once per frame and side, then cached.
         /// </summary>
@@ -638,6 +741,47 @@ namespace BoWeather.Particles
             Marshal.Copy(px, 0, od.Scan0, px.Length);
             o.UnlockBits(od);
             f.TreeLit[k] = o;
+            return o;
+        }
+
+        /// <summary>Warm pink-amber glow a sakura Chochin lantern casts onto nearby characters.</summary>
+        public static Bitmap LanternLitOverlay(CharacterFrame f, int side)
+        {
+            if (f == null || f.Image == null) return null;
+            if (f.LanternLit == null) f.LanternLit = new Bitmap[2];
+            int k = side > 0 ? 1 : 0;
+            if (f.LanternLit[k] != null) return f.LanternLit[k];
+
+            int w = f.Image.Width, h = f.Image.Height;
+            int[] px = new int[w * h];
+            using (Bitmap copy = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(copy)) g.DrawImageUnscaled(f.Image, 0, 0);
+                BitmapData d = copy.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(d.Scan0, px, 0, px.Length);
+                copy.UnlockBits(d);
+            }
+            float lightY = f.OffsetY - 88f;
+            for (int y = 0; y < h; y++)
+            {
+                float fy = 1f - Math.Abs(y - lightY) / 95f;
+                fy = 0.14f + 0.86f * Math.Max(0f, Math.Min(1f, fy)) * Math.Max(0f, Math.Min(1f, fy));
+                for (int x = 0; x < w; x++)
+                {
+                    int i = y * w + x;
+                    int a = (px[i] >> 24) & 255;
+                    if (a < 8) { px[i] = 0; continue; }
+                    float u = w > 1 ? x / (float)(w - 1) : 0.5f;
+                    float fx = 0.14f + 0.86f * (float)Math.Pow(side > 0 ? u : 1f - u, 1.8);
+                    int na = (int)(a * fx * fy * 0.50f);
+                    px[i] = (na << 24) | (255 << 16) | (194 << 8) | 212;
+                }
+            }
+            Bitmap o = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            BitmapData od = o.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            Marshal.Copy(px, 0, od.Scan0, px.Length);
+            o.UnlockBits(od);
+            f.LanternLit[k] = o;
             return o;
         }
 
@@ -876,12 +1020,63 @@ namespace BoWeather.Particles
             set.HasHotCocoa = LoadPose(ctx, "hot_cocoa", out set.HotCocoaRight, out set.HotCocoaLeft);
 
             // Expressive autumn poses (leaf toss, mini broom sweep, yaki-imo, hot tea)
-            set.HasLeafToss = LoadPose(ctx, "leaf_scoop", out set.LeafScoopRight, out set.LeafScoopLeft)
-                && LoadPose(ctx, "leaf_toss", out set.LeafTossRight, out set.LeafTossLeft);
+            bool hasLeafScoop = LoadPose(ctx, "leaf_scoop", out set.LeafScoopRight, out set.LeafScoopLeft);
+            bool hasLeafTossPose = LoadPose(ctx, "leaf_toss", out set.LeafTossRight, out set.LeafTossLeft);
+            set.HasLeafToss = hasLeafScoop && hasLeafTossPose;
             set.HasLeafSweep = LoadPose(ctx, "leaf_sweep_1", out set.LeafSweep1Right, out set.LeafSweep1Left)
                 && LoadPose(ctx, "leaf_sweep_2", out set.LeafSweep2Right, out set.LeafSweep2Left);
             set.HasYakiImo = LoadPose(ctx, "yaki_imo", out set.YakiImoRight, out set.YakiImoLeft);
             set.HasHotTea = LoadPose(ctx, "hot_tea", out set.HotTeaRight, out set.HotTeaLeft);
+            CharacterFrame[] petR = new CharacterFrame[4];
+            CharacterFrame[] petL = new CharacterFrame[4];
+            bool hasAllPet4 = true;
+            for (int pk = 0; pk < 4; pk++)
+            {
+                if (!LoadPose(ctx, "cat_pet_" + (pk + 1), out petR[pk], out petL[pk]))
+                {
+                    hasAllPet4 = false;
+                    break;
+                }
+            }
+            if (hasAllPet4)
+            {
+                set.CatPetRight = petR;
+                set.CatPetLeft = petL;
+                set.HasCatPet = true;
+            }
+            else
+            {
+                CharacterFrame singleR, singleL;
+                if (LoadPose(ctx, "cat_pet", out singleR, out singleL))
+                {
+                    set.CatPetRight = new CharacterFrame[] { singleR };
+                    set.CatPetLeft = new CharacterFrame[] { singleL };
+                    set.HasCatPet = true;
+                }
+                else if (set.HasJarOpen)
+                {
+                    set.CatPetRight = new CharacterFrame[] { set.JarOpenRight };
+                    set.CatPetLeft = new CharacterFrame[] { set.JarOpenLeft };
+                    set.HasCatPet = true;
+                }
+            }
+            CharacterFrame[] playR = new CharacterFrame[4];
+            CharacterFrame[] playL = new CharacterFrame[4];
+            bool hasAllPlay4 = true;
+            for (int pk = 0; pk < 4; pk++)
+            {
+                if (!LoadPose(ctx, "cat_play_" + (pk + 1), out playR[pk], out playL[pk]))
+                {
+                    hasAllPlay4 = false;
+                    break;
+                }
+            }
+            if (hasAllPlay4)
+            {
+                set.CatPlayRight = playR;
+                set.CatPlayLeft = playL;
+                set.HasCatPlay = true;
+            }
 
             // Butterfly net (firefly nights)
             set.NetSwingRight = new CharacterFrame[3];
@@ -1047,6 +1242,58 @@ namespace BoWeather.Particles
         public int SweepLeavesGathered;
         public int SweepCooldown;
         public int AutumnCozyCooldown;
+
+        // Sakura season activities
+        public const int StateHanamiSit = 41;
+        public const int StateSakuraTreeWatch = 42;
+        public const int StatePetalCatch = 43;
+        public const int StateFanBreeze = 44;
+        public const int StateHanamiDango = 45;
+        public const int StateSakuraPhoto = 46;
+        public const int StatePetalToss = 47;
+        public const int StateSensuWave = 48;
+        public bool InSakuraAction { get { return State >= StateHanamiSit && State <= StateSensuWave; } }
+
+        public SakuraTree TargetSakuraTree, LastSakuraTree;
+        public HanamiMat TargetHanamiMat, LastHanamiMat;
+        public bool SakuraHeading;
+        public float SakuraSpotX;
+        public Particle CatchPetal;
+        public int PetalCatchSmileTimer;
+        public int PetalCatchCooldown;
+        public int HeadPetalTimer;
+        public int HeadPetalColorIdx;
+        public float HeadPetalAngle;
+        public float HeadPetalOffsetX;
+        public int FanCooldown;
+        public int SakuraBreakCooldown;
+        public int PhotoPhase;           // 0=aim camera, 1=flash, 2=happy wave
+        public int PhotoTick;
+        public int PetalStepTick;
+        public RainCharacter PetalTossPartner;
+        public int PetalTossPhase;       // 0=position, 1=gather, 2=toss, 3=cheer, 4=wait partner
+        public int PetalTossRounds;
+        public int PetalTossCooldown;
+        public int SensuTick;
+
+        // Character <-> Cat interactions (active across all 5 seasons)
+        public const int StateCatPet = 49;
+        public const int StateCatFeed = 50;
+        public const int StateCatPlay = 51;
+        public bool InCatAction { get { return State >= StateCatPet && State <= StateCatPlay; } }
+
+        public bool CatHeading;
+        public float CatSpotX;
+        public float CatBowlX;
+        public int CatPhase;
+        public int CatTick;
+        public int CatCooldown;
+        private static readonly int[] CatPetSeq = { 0, 1, 2, 3, 2, 1 };
+        public int CatPetFrameIndex { get { return CatPetSeq[(CatTick / 12) % CatPetSeq.Length]; } }
+        private static readonly int[] CatPlaySeq = { 0, 1, 2, 1, 0, 3 };
+        public const int CatPlayFrameTicks = 16;
+        public int CatPlayFrameIndex { get { return CatPlaySeq[(CatTick / CatPlayFrameTicks) % CatPlaySeq.Length]; } }
+        public float CatPlayFrameProgress { get { return (CatTick % CatPlayFrameTicks) / (float)CatPlayFrameTicks; } }
 
         public readonly List<JarFly> NetFlies = new List<JarFly>();
         public int NetCooldown;
@@ -1276,11 +1523,12 @@ namespace BoWeather.Particles
                                 if (s.HasLeafToss) return right ? s.LeafScoopRight : s.LeafScoopLeft;
                                 return s.HasJarLook ? (right ? s.JarLookRight : s.JarLookLeft) : (side ?? (right ? s.IdleRight : s.IdleLeft));
                             case 2:
-                                if (s.HasLeafToss) return right ? s.LeafTossRight : s.LeafTossLeft;
-                                return (s.HasWaveNoUmbrella ? (right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft) : front) ?? (right ? s.IdleRight : s.IdleLeft);
+                                if (s.LeafTossRight != null) return right ? s.LeafTossRight : s.LeafTossLeft;
+                                if (s.HasSnowFight) return right ? s.SnowThrow2Right : s.SnowThrow2Left;
+                                return (s.HasWaveNoUmbrella ? (right ? s.WaveNoUmbrellaLeft : s.WaveNoUmbrellaRight) : front) ?? (right ? s.IdleRight : s.IdleLeft);
                             case 3:
-                                if (LeafTossPartner == null && s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
-                                return (s.HasWaveNoUmbrella ? (right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft) : front) ?? (right ? s.IdleRight : s.IdleLeft);
+                                if (s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                                return (s.HasWaveNoUmbrella ? (right ? s.WaveNoUmbrellaLeft : s.WaveNoUmbrellaRight) : front) ?? (right ? s.IdleRight : s.IdleLeft);
                             default:
                                 return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
                         }
@@ -1299,6 +1547,105 @@ namespace BoWeather.Particles
                     case StateHotTea:
                         if (s.HasHotTea) return right ? s.HotTeaRight : s.HotTeaLeft;
                         return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateHanamiSit:
+                        if (SakuraHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (s.HasSit) return right ? s.SitRight : s.SitLeft;
+                        if (s.HasJarLook) return right ? s.JarLookRight : s.JarLookLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateSakuraTreeWatch:
+                        if (SakuraHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                        return front ?? (right ? s.IdleRight : s.IdleLeft);
+                    case StatePetalCatch:
+                        if (PetalCatchSmileTimer > 0)
+                        {
+                            if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                            return front ?? (right ? s.IdleRight : s.IdleLeft);
+                        }
+                        if (s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateFanBreeze:
+                        if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateHanamiDango:
+                        if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateSakuraPhoto:
+                        if (SakuraHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (PhotoPhase == 2 && s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                        return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StatePetalToss:
+                        switch (PetalTossPhase)
+                        {
+                            case 0:
+                                if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                                return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                            case 1:
+                                if (s.HasJarLook) return right ? s.JarLookRight : s.JarLookLeft;
+                                if (s.HasSit) return right ? s.SitRight : s.SitLeft;
+                                return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
+                            case 2:
+                                if (s.LeafTossRight != null) return right ? s.LeafTossRight : s.LeafTossLeft;
+                                if (s.HasSnowFight) return right ? s.SnowThrow2Right : s.SnowThrow2Left;
+                                return (s.HasWaveNoUmbrella ? (right ? s.WaveNoUmbrellaLeft : s.WaveNoUmbrellaRight) : front) ?? (right ? s.IdleRight : s.IdleLeft);
+                            case 3:
+                                if (s.HasLookUpNight) return right ? s.LookUpNightRight : s.LookUpNightLeft;
+                                return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                            default:
+                                return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
+                        }
+                    case StateSensuWave:
+                        if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateCatPet:
+                        if (CatHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (CatPhase == 1 && s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaRight : s.WaveNoUmbrellaLeft;
+                        if (s.HasCatPet)
+                        {
+                            CharacterFrame[] arr = right ? s.CatPetRight : s.CatPetLeft;
+                            int idx = arr.Length >= 4 ? CatPetFrameIndex : 0;
+                            return arr[Math.Min(idx, arr.Length - 1)];
+                        }
+                        if (s.HasJarLook) return right ? s.JarLookRight : s.JarLookLeft;
+                        return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateCatFeed:
+                        if (CatHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (CatPhase == 0 && s.HasJarLook) return right ? s.JarLookRight : s.JarLookLeft;
+                        return front ?? (side ?? (right ? s.IdleRight : s.IdleLeft));
+                    case StateCatPlay:
+                        if (CatHeading)
+                        {
+                            if (s.WalkNoUmbrellaRight != null) return right ? s.WalkNoUmbrellaRight[Frame] : s.WalkNoUmbrellaLeft[Frame];
+                            return right ? s.WalkRight[Frame] : s.WalkLeft[Frame];
+                        }
+                        if (s.HasCatPlay)
+                        {
+                            CharacterFrame[] arr = right ? s.CatPlayRight : s.CatPlayLeft;
+                            return arr[Math.Min(CatPlayFrameIndex, arr.Length - 1)];
+                        }
+                        // Fallback when no cat_play_1..4 sprites: flipped WaveNoUmbrella + procedural wand
+                        if (s.HasWaveNoUmbrella) return right ? s.WaveNoUmbrellaLeft : s.WaveNoUmbrellaRight;
+                        return side ?? (front ?? (right ? s.IdleRight : s.IdleLeft));
                     default:
                         // looking back / up, waving, held: standing facing the viewer, watching the fireflies
                         return front ?? (right ? s.IdleRight : s.IdleLeft);
@@ -1330,6 +1677,11 @@ namespace BoWeather.Particles
                         return right ? Sprites.StandRight : Sprites.StandLeft;
                     case StateHeld:
                     case StateFalling: return right ? Sprites.HeldRight : Sprites.HeldLeft;
+                    case StateCatPet:
+                    case StateCatFeed:
+                    case StateCatPlay:
+                        if (CatHeading) return right ? Sprites.WalkRight[Frame] : Sprites.WalkLeft[Frame];
+                        return right ? Sprites.DownRight : Sprites.DownLeft;
                     default:
                         if (SharingUnderPartner) return right ? Sprites.WalkNoUmbrellaRight[Frame] : Sprites.WalkNoUmbrellaLeft[Frame];
                         return right ? Sprites.WalkRight[Frame] : Sprites.WalkLeft[Frame];

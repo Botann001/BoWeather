@@ -204,6 +204,7 @@ namespace BoWeather.Particles
             if (string.IsNullOrEmpty(outfit)) return isId ? "Seragam" : "Uniform";
             if (string.Equals(outfit, "winter", StringComparison.OrdinalIgnoreCase)) return isId ? "Mantel Salju" : "Winter coat";
             if (string.Equals(outfit, "autumn", StringComparison.OrdinalIgnoreCase)) return isId ? "Sweter Gugur" : "Autumn knit";
+            if (string.Equals(outfit, "spring", StringComparison.OrdinalIgnoreCase)) return isId ? "Pastel Semi" : "Spring pastel";
             if (outfit.Length == 0) return outfit;
             return char.ToUpperInvariant(outfit[0]) + outfit.Substring(1).Replace('_', ' ');
         }

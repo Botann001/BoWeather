@@ -1,29 +1,57 @@
-# Temporary files & logs
+# Secrets & credentials
+.env
+.env.*
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+credentials.json
+
+# Temporary files, logs & local databases
 *.tmp
 *.log
+*.sqlite
+*.db
+
+# Dependencies & build outputs
+node_modules/
+vendor/
+.venv/
+__pycache__/
+dist/
+build/
+target/
+.gradle/
+*.apk
+*.aab
+*.exe
+*.zip
 
 # Visual Studio / IDE
 .vs/
 .vscode/
+.idea/workspace.xml
+.idea/caches/
+.idea/libraries/
+.idea/.name
 *.suo
 *.user
 *.userosscache
 *.sln.docstates
 
-# Windows
+# OS files
+.DS_Store
 Thumbs.db
 [Dd]esktop.ini
-
-# Builds & Releases
-dist/
-*.zip
 
 # User local settings
 christmas_settings.txt
 theme_mode.txt
 language.txt
+character_looks.txt
 
 # Scratch
 scratch/
-
-character_looks.txt

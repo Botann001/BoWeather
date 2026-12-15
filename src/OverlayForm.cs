@@ -279,13 +279,15 @@ namespace BoWeather
 
         public bool IsPrimary { get { return _isPrimary; } }
         public IList<OverlayForm> SecondaryOverlays { get { return _secondaryOverlays.AsReadOnly(); } }
-        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting || _isLeafInteracting || _isRainInteracting || _isFireflyInteracting || _isCatInteracting || _isCharInteracting; } }
+        private bool IsInteracting { get { return _isHookInteracting || _isChristmasInteracting || _isRightClickInteracting || _isLeafInteracting || _isRainInteracting || _isFireflyInteracting || _isSakuraInteracting || _isCatInteracting || _isCharInteracting; } }
         private bool _isCatInteracting = false;     // the cat is held (or a click on it is in progress)
         private bool _isCharInteracting = false;    // a human character is held (or a click on it is in progress)
         private bool _isRainInteracting = false;
         private bool _rainConsumedDown = false;
         private bool _isFireflyInteracting = false;
         private bool _fireflyConsumedDown = false;
+        private bool _isSakuraInteracting = false;
+        private bool _sakuraConsumedDown = false;
 
         /// <summary>Runs an action while this overlay's interaction lock is held (UI panels changing scene state).</summary>
         public void RunLocked(Action action)
@@ -1000,6 +1002,7 @@ namespace BoWeather
                 if (nCode >= 0 && !_isPaused && _particleSystem != null &&
                     (_particleSystem.CurrentEffect == EffectType.Snow || _particleSystem.CurrentEffect == EffectType.AutumnLeaves ||
                      _particleSystem.CurrentEffect == EffectType.Rain || _particleSystem.CurrentEffect == EffectType.Fireflies ||
+                     _particleSystem.CurrentEffect == EffectType.Sakura ||
                      CatManager.TotalCats > 0 || RainManager.TotalCharacters > 0))  // cat & human characters work in every weather, Sakura too
                 {
                     int msg = wParam.ToInt32();
@@ -1037,7 +1040,7 @@ namespace BoWeather
 
                     // Each monitor has its own overlay and SnowballManager. When a dragged snowball/snowman
                     // is carried onto another monitor, hand it over so that monitor draws and owns it.
-                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting || target._isRainInteracting || target._isFireflyInteracting || target._isCatInteracting || target._isCharInteracting))
+                    if (msg == WM_MOUSEMOVE && (target._isHookInteracting || target._isChristmasInteracting || target._isRainInteracting || target._isFireflyInteracting || target._isSakuraInteracting || target._isCatInteracting || target._isCharInteracting))
                     {
                         OverlayForm dest = FindOverlayAt(hook.pt.x, hook.pt.y);
                         if (dest != null && dest != target && !dest.IsDisposed && TryTransferDrag(target, dest, hook.pt))
@@ -1068,6 +1071,7 @@ namespace BoWeather
                             target._isLeafInteracting = false;
                             target._isRainInteracting = false;
                             target._isFireflyInteracting = false;
+                            target._isSakuraInteracting = false;
                             target._isCatInteracting = false;
                             target._isCharInteracting = false;
                             target._charRightDown = false;
@@ -1453,6 +1457,89 @@ namespace BoWeather
             return false;
         }
 
+        /// <summary>Sakura mode: drag tree/mat/lantern with Hand, wave Sensu fan with left-click, right-click tree to shake petals.</summary>
+        private bool ProcessSakuraHookEvent(int msg, MSLLHOOKSTRUCT hook, int mouseX, int mouseY)
+        {
+            SakuraManager sakura = _particleSystem.Sakura;
+            if (sakura == null) return false;
+
+            if (msg == WM_LBUTTONDOWN)
+            {
+                SakuraTool tool = SakuraTools.Current;
+                IntPtr wnd = WindowFromPoint(hook.pt);
+                if (tool == SakuraTool.Hand)
+                {
+                    if (sakura.HitLantern(mouseX, mouseY) == null && sakura.HitMat(mouseX, mouseY) == null && sakura.HitTree(mouseX, mouseY) == null)
+                        return false;
+                    if (sakura.BeginTool(tool, mouseX, mouseY, _windowManager))
+                    {
+                        _isSakuraInteracting = true;
+                        _sakuraConsumedDown = true;
+                        return true;
+                    }
+                    return false;
+                }
+
+                bool onWindowPetals = sakura.HasWindowPetalsNear(mouseX, mouseY);
+                if (!IsDesktopOrTaskbarWindow(wnd) && !onWindowPetals) return false;
+                if (sakura.BeginTool(tool, mouseX, mouseY, _windowManager))
+                {
+                    _isSakuraInteracting = true;
+                    _sakuraConsumedDown = IsDesktopWindow(wnd) || onWindowPetals;
+                    return _sakuraConsumedDown;
+                }
+                return false;
+            }
+            else if (msg == WM_MOUSEMOVE)
+            {
+                if (_isSakuraInteracting) sakura.MoveTool(mouseX, mouseY, _windowManager);
+            }
+            else if (msg == WM_LBUTTONUP)
+            {
+                if (_isSakuraInteracting)
+                {
+                    _isSakuraInteracting = false;
+                    sakura.EndTool(mouseX, mouseY, _windowManager);
+                    bool consume = _sakuraConsumedDown;
+                    _sakuraConsumedDown = false;
+                    return consume;
+                }
+            }
+            else if (msg == WM_RBUTTONDOWN)
+            {
+                SakuraTree t = sakura.HitTree(mouseX, mouseY);
+                if (t != null)
+                {
+                    _isRightClickInteracting = true;
+                    sakura.ShakeOrRemoveTree(t);
+                    return true;
+                }
+                HanamiMat m = sakura.HitMat(mouseX, mouseY);
+                if (m != null)
+                {
+                    _isRightClickInteracting = true;
+                    sakura.RemoveMat(m);
+                    return true;
+                }
+                SakuraLantern l = sakura.HitLantern(mouseX, mouseY);
+                if (l != null)
+                {
+                    _isRightClickInteracting = true;
+                    sakura.RemoveLantern(l);
+                    return true;
+                }
+            }
+            else if (msg == WM_RBUTTONUP)
+            {
+                if (_isRightClickInteracting)
+                {
+                    _isRightClickInteracting = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>Season tools (picked in the Control Center) only exist in their season: go back to the hand otherwise.</summary>
         private void UpdateLeafToolbar()
         {
@@ -1468,6 +1555,10 @@ namespace BoWeather
             if (_particleSystem.CurrentEffect != EffectType.Fireflies && FireflyTools.Current != FireflyTool.Hand)
             {
                 FireflyTools.Current = FireflyTool.Hand;
+            }
+            if (_particleSystem.CurrentEffect != EffectType.Sakura && SakuraTools.Current != SakuraTool.Hand)
+            {
+                SakuraTools.Current = SakuraTool.Hand;
             }
         }
 
@@ -1672,7 +1763,8 @@ namespace BoWeather
                 EffectType fx = _particleSystem.CurrentEffect;
                 if ((fx == EffectType.AutumnLeaves && LeafTools.Current != LeafTool.Hand) ||
                     (fx == EffectType.Rain && RainTools.Current != RainTool.Hand) ||
-                    (fx == EffectType.Fireflies && FireflyTools.Current != FireflyTool.Hand))
+                    (fx == EffectType.Fireflies && FireflyTools.Current != FireflyTool.Hand) ||
+                    (fx == EffectType.Sakura && SakuraTools.Current != SakuraTool.Hand))
                 {
                     return false;
                 }
@@ -1776,7 +1868,10 @@ namespace BoWeather
             bool charConsume = ProcessCharacterHookEvent(msg, mouseX, mouseY, out charHandled);
             if (charHandled) return charConsume;
 
-            if (_particleSystem.CurrentEffect == EffectType.Sakura) return false;   // nothing else to click in Sakura
+            if (_particleSystem.CurrentEffect == EffectType.Sakura)
+            {
+                return ProcessSakuraHookEvent(msg, hook, mouseX, mouseY);
+            }
 
             if (_particleSystem.CurrentEffect == EffectType.AutumnLeaves)
             {
