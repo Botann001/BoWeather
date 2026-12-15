@@ -6,7 +6,22 @@
 
 ---
 
-## 🆕 What's New in v1.2.0
+## 🆕 What's New in v1.3.0
+
+- **🐱 Interactive Desktop Cat (`+ Cat`):** a British Shorthair desktop cat across all 5 seasons with a 12-frame smooth walk cycle, cursor head-tracking, 4-frame paw-licking grooming, parabolic window jumping, firefly chasing & nose-perching, bus-stop sheltering in rain, snowplow dodging, and Hanami mat napping.
+- **🤝 All-Season Character ↔ Cat Interactions:**
+  - **4-frame head petting** across all 10 outfits (quietly pets sleeping cats without waking them).
+  - **Floor fish treat bowl** feeding with animated cat munching.
+  - **4-frame *Nekojarashi* feather teaser wand** with synchronized mid-air cat leaping.
+  - **Following & umbrella sharing** in rain plus passing paw greetings.
+- **🌸 Sakura Tools & Activities:** plant blooming **Sakura Trees**, lay **Hanami Mats** (with warm matcha tea), wave a **Folding Fan (*Sensu*)**, hang glowing **Chochin Lanterns**, plus *Hanami Dango*, sakura photos, petal catching, and paired petal tossing.
+- **🧥 All-Season Characters & 5 Outfits:** Schoolgirl & Schoolboy now persist across all 5 seasons with **Uniform, Spring Pastel, Autumn Sweater, Winter Coat, and Yukata** outfits (including rain umbrellas & fixed hats), plus snow activities (snowball fight, warm hands, hot cocoa, snowplow reaction, breath puffs) and autumn activities (leaf-pile jump, sweeping, *yaki-imo*, hot tea, leaf toss).
+
+See the [full v1.3.0 release notes](https://github.com/Botann001/BoWeather/releases/tag/v1.3.0) for details.
+
+---
+
+## Previous Update: v1.2.0
 
 - **⛄ Snowman dress-up panel:** right-click a finished snowman to open a "Fashion week, but colder." panel with **Hat, Face, Body and Clothes** tabs. Each snowman keeps its own outfit.
 - **🎄 Redrawn Christmas decorations:** all decorations are now sharp vector art at any size, plus **4 new ones**: Snowman, Reindeer, Snowflake and Lantern.
