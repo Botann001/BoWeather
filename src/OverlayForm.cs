@@ -368,11 +368,17 @@ namespace BoWeather
             if (_isPrimary)
             {
                 _particleSystem.SnowplowSummoned += OnPrimarySnowplowSummoned;
-                // "+ Cat" in the tool panels: the cat walks in on the main monitor
+                // "+ Cat" & "+ Box" in the tool panels: walk in / drop on the main monitor
                 CatManager.RequestAdd = delegate
                 {
                     bool added = false;
                     RunLocked(delegate { added = _particleSystem.Cat.AddCat(); });
+                    return added;
+                };
+                CatManager.RequestAddBox = delegate
+                {
+                    bool added = false;
+                    RunLocked(delegate { added = _particleSystem.Cat.AddBox(); });
                     return added;
                 };
                 // "+ Siswi" / "+ Siswa" in the tool panels: the character walks in on the main monitor
@@ -1003,7 +1009,7 @@ namespace BoWeather
                     (_particleSystem.CurrentEffect == EffectType.Snow || _particleSystem.CurrentEffect == EffectType.AutumnLeaves ||
                      _particleSystem.CurrentEffect == EffectType.Rain || _particleSystem.CurrentEffect == EffectType.Fireflies ||
                      _particleSystem.CurrentEffect == EffectType.Sakura ||
-                     CatManager.TotalCats > 0 || RainManager.TotalCharacters > 0))  // cat & human characters work in every weather, Sakura too
+                     CatManager.TotalCats > 0 || CatManager.TotalBoxes > 0 || RainManager.TotalCharacters > 0))  // cat, box & human characters work in every weather, Sakura too
                 {
                     int msg = wParam.ToInt32();
 
@@ -1805,7 +1811,7 @@ namespace BoWeather
             CatManager cat = _particleSystem.Cat;
             if (msg == WM_LBUTTONDOWN)
             {
-                if (cat.HasCat && !IsInteracting && cat.BeginDrag(mouseX, mouseY))
+                if (cat.HasAny && !IsInteracting && cat.BeginDrag(mouseX, mouseY))
                 {
                     _isCatInteracting = true;
                     handled = true;
@@ -1828,9 +1834,8 @@ namespace BoWeather
             }
             else if (msg == WM_RBUTTONDOWN)
             {
-                if (cat.HasCat && !IsInteracting && cat.HitTest(mouseX, mouseY))
+                if (cat.HasAny && !IsInteracting && cat.HandleRightClick(mouseX, mouseY))
                 {
-                    cat.SendHome();
                     _isRightClickInteracting = true;
                     _catRightDown = true;
                     handled = true;

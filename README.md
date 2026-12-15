@@ -8,7 +8,7 @@
 
 ## 🆕 What's New in v1.3.0
 
-- **🐱 Interactive Desktop Cat (`+ Cat`):** a British Shorthair desktop cat across all 5 seasons with a 12-frame smooth walk cycle, cursor head-tracking, 4-frame paw-licking grooming, parabolic window jumping, firefly chasing & nose-perching, bus-stop sheltering in rain, snowplow dodging, and Hanami mat napping.
+- **🐱 Interactive Desktop Cat (`+ Cat`) & Cardboard Box (`+ Box`):** a British Shorthair desktop cat across all 5 seasons with a 12-frame smooth walk cycle, cursor head-tracking, 4-frame paw-licking grooming, parabolic window jumping, window-edge peeking, an interactive movable **cardboard box** (`+ Box` in every tool panel + automatic edge box) with 10 lively in-box animations (sniffing, climbing in, peeking, loafing, paw-swatting at the cursor, diving, and napping), firefly chasing & nose-perching, bus-stop sheltering in rain, snowplow dodging, and Hanami mat napping.
 - **🤝 All-Season Character ↔ Cat Interactions:**
   - **4-frame head petting** across all 10 outfits (quietly pets sleeping cats without waking them).
   - **Floor fish treat bowl** feeding with animated cat munching.

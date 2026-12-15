@@ -45,7 +45,9 @@ namespace BoWeather.Particles
             { "react_surprised", 0 }, { "react_happy", 0 }, { "react_paw", 1 }, { "react_roll", -1 },
             { "groom", 1 }, { "groom_1", 1 }, { "groom_2", 1 }, { "groom_3", 1 }, { "groom_4", 1 },
             { "jump_1", 1 }, { "jump_2", 1 }, { "jump_3", 1 }, { "jump_4", 1 },
-            { "stretch", -1 }, { "pounce", 0 }, { "back", 0 }, { "peek", 0 }, { "box", 0 },
+            { "stretch", -1 }, { "pounce", 0 }, { "back", 0 }, { "peek", 0 }, { "box", 0 }, { "box_empty", 0 },
+            { "box_sniff", -1 }, { "box_climb", 0 }, { "box_sit", 0 }, { "box_happy", 0 }, { "box_peek", 0 },
+            { "box_sleep", 0 }, { "box_loaf", 0 }, { "box_tilt", 0 }, { "box_paw", 0 }, { "box_dive", 0 },
             { "wave_paw", -1 }, { "held", 0 }
         };
 
@@ -336,17 +338,22 @@ namespace BoWeather.Particles
     public class CatManager
     {
         public const int MaxCats = 1;
+        public const int MaxBoxes = 1;
         private static int _total;            // cats on all monitors
+        private static int _totalBoxes;       // cardboard boxes on all monitors
         private static readonly object _totalLock = new object();
         public static int TotalCats { get { lock (_totalLock) return _total; } }
+        public static int TotalBoxes { get { lock (_totalLock) return _totalBoxes; } }
 
-        /// <summary>The "+ Cat" buttons in the tool panels call this (set by the primary overlay).</summary>
+        /// <summary>The "+ Cat" and "+ Box" buttons in the tool panels call these (set by the primary overlay).</summary>
         public static Func<bool> RequestAdd;
+        public static Func<bool> RequestAddBox;
 
         public const int StWalk = 0, StSit = 1, StGroom = 2, StStretch = 3, StSleep = 4, StReact = 5, StHeld = 6, StFalling = 7;
         public const int StStalk = 8, StChase = 9, StNosePerch = 10, StWatchJar = 11, StSeekShelter = 12;
         public const int StJumpPrep = 13, StJump = 14, StJumpLand = 15;
         public const int StSocial = 16, StFollowChar = 17;
+        public const int StSeekBox = 18, StInBox = 19, StPeek = 20;
 
         private static readonly string[] GroomSeq =
         {
@@ -402,19 +409,42 @@ namespace BoWeather.Particles
             public RainCharacter FollowChar;   // character the cat is tagging along behind / sheltering under
             public int FollowCooldown;
             public int GreetCharCooldown;
+            public int BoxCooldown;            // cooldown before hopping back into a box or spawning an auto-box
+            public int BoxNapTimer;            // occasional cozy zzz while relaxing inside the box
+            public int BoxPhase;               // 0=sniffing outside, 1=climbing over rim, 2=cozy inside cycling poses
+            public int BoxSubTimer;            // frames until next box pose / phase transition
+        }
+
+        private class CatBox
+        {
+            public float X, Y, Vy, PrevY;
+            public IntPtr Window = IntPtr.Zero;
+            public float WinOffsetX;
+            public float GrabOffsetX, GrabOffsetY;
+            public float Alpha = 0f;
+            public float LandSquash;
+            public bool Falling, Grabbed, Removing, Auto;
         }
 
         private readonly Random _rand = new Random();
         private Cat _cat;
+        private CatBox _box;
         private readonly List<CatFx> _fx = new List<CatFx>();
         private int _screenW = 1920, _screenH = 1080, _floorY = 1040;
         private float _tick;
 
         private bool _down, _dragging;
+        private bool _downOnBox, _draggingBox;
         private float _pressX, _pressY, _lastX;
 
         public bool HasCat { get { return _cat != null; } }
-        public bool IsDragging { get { return _down && _cat != null; } }
+        public bool HasBox { get { return _box != null && !_box.Removing; } }
+        public bool HasAny { get { return _cat != null || _box != null; } }
+        public bool IsBoxAuto { get { return _box != null && _box.Auto; } }
+        public float BoxX { get { return _box != null ? _box.X : 0f; } }
+        public float BoxY { get { return _box != null ? _box.Y : 0f; } }
+        public IntPtr BoxWindow { get { return _box != null ? _box.Window : IntPtr.Zero; } }
+        public bool IsDragging { get { return (_down && _cat != null) || (_downOnBox && _box != null); } }
         public int State { get { return _cat != null ? _cat.State : -1; } }
         public float CatX { get { return _cat != null ? _cat.X : 0f; } }
         public float CatY { get { return _cat != null ? _cat.Y : 0f; } }
@@ -552,10 +582,105 @@ namespace BoWeather.Particles
         private void RemoveCat()
         {
             if (_cat == null) return;
+            if (_box != null && _box.Auto) _box.Removing = true;
             _cat = null;
             _fx.Clear();
             _down = _dragging = false;
             lock (_totalLock) { if (_total > 0) _total--; }
+        }
+
+        /// <summary>Places a movable cardboard box on the taskbar (or promotes an existing auto-box to a permanent box).</summary>
+        public bool AddBox(bool autoBox = false, float? atX = null)
+        {
+            CatSprites s = Sprites;
+            if (s == null || !s.Has("box")) return false;
+            if (_box != null)
+            {
+                if (!autoBox && (_box.Auto || _box.Removing))
+                {
+                    _box.Auto = false;
+                    _box.Removing = false;
+                    _box.Alpha = Math.Max(_box.Alpha, 0.25f);
+                    return true;
+                }
+                return false;
+            }
+            lock (_totalLock)
+            {
+                if (_totalBoxes >= MaxBoxes) return false;
+                _totalBoxes++;
+            }
+            int w = _screenW > 0 ? _screenW : 1920;
+            CatBox b = new CatBox();
+            if (atX.HasValue)
+            {
+                b.X = Math.Max(68f, Math.Min(w - 68f, atX.Value));
+            }
+            else if (_cat != null && !_cat.Leaving && _cat.Window == IntPtr.Zero)
+            {
+                float off = _cat.X < w * 0.5f ? 115f : -115f;
+                b.X = Math.Max(68f, Math.Min(w - 68f, _cat.X + off));
+            }
+            else
+            {
+                b.X = Math.Max(90f, Math.Min(w - 90f, w * 0.78f));
+            }
+            b.Auto = autoBox;
+            if (autoBox)
+            {
+                b.Y = _floorY;
+                b.Falling = false;
+                b.Alpha = 0.05f;
+            }
+            else
+            {
+                b.Y = Math.Max(40f, _floorY - 95f);
+                b.PrevY = b.Y;
+                b.Vy = 0f;
+                b.Falling = true;
+                b.Alpha = 1f;
+            }
+            _box = b;
+            if (!autoBox && _cat != null) _cat.BoxCooldown = Math.Min(_cat.BoxCooldown, 40);
+            return true;
+        }
+
+        /// <summary>Right-click on the box: fades and removes it (popping the cat safely out if inside).</summary>
+        public void RemoveBox()
+        {
+            if (_box == null) return;
+            PopCatOutOfBox(false);
+            _box.Removing = true;
+            _box.Grabbed = false;
+            _downOnBox = _draggingBox = false;
+        }
+
+        private void DestroyBoxImmediate()
+        {
+            if (_box == null) return;
+            _box = null;
+            _downOnBox = _draggingBox = false;
+            lock (_totalLock) { if (_totalBoxes > 0) _totalBoxes--; }
+        }
+
+        private void PopCatOutOfBox(bool startledJump)
+        {
+            Cat c = _cat;
+            if (c == null || c.State != StInBox) return;
+            if (startledJump)
+            {
+                int dir = c.X < (_screenW > 0 ? _screenW : 1920) * 0.5f ? 1 : -1;
+                AddFx("exclaim", c.X + dir * 12f, c.Y - 56f);
+                StartJump(c, dir * 2.5f, -7.8f, null, 0, IntPtr.Zero);
+            }
+            else
+            {
+                c.State = StSit;
+                c.Pose = "sit_front";
+                c.Timer = 90 + _rand.Next(0, 60);
+                c.LandSquash = 0.5f;
+            }
+            c.BoxCooldown = 480 + _rand.Next(0, 240);
         }
 
         private static void ClearTargets(Cat c)
@@ -572,6 +697,7 @@ namespace BoWeather.Particles
         {
             if (_cat == null) return;
             ClearTargets(_cat);
+            if (_cat.State == StInBox && _box != null && _box.Auto) _box.Removing = true;
             if (_cat.State == StHeld || _cat.State == StFalling || _cat.State == StJump) { _cat.State = StFalling; _cat.Vx = 0f; }
             else { _cat.State = StWalk; _cat.Pose = "walk"; }
             _cat.Leaving = true;
@@ -590,7 +716,7 @@ namespace BoWeather.Particles
                 CatSprites s = Sprites;
                 if (c == null || s == null) return null;
                 bool isWalkingSprite = c.State == StWalk || (c.State == StChase && c.Pose == "walk") || c.State == StSeekShelter ||
-                    (c.State == StWatchJar && c.Pose == "walk") || (c.State == StSocial && c.Pose == "walk") || (c.State == StFollowChar && c.Pose == "walk");
+                    c.State == StSeekBox || (c.State == StWatchJar && c.Pose == "walk") || (c.State == StSocial && c.Pose == "walk") || (c.State == StFollowChar && c.Pose == "walk");
                 if (isWalkingSprite)
                 {
                     CharacterFrame[] arr = c.Facing > 0 ? s.WalkRight : s.WalkLeft;
@@ -604,26 +730,102 @@ namespace BoWeather.Particles
         public bool HitTest(float x, float y)
         {
             CharacterFrame f = CurrentFrame;
-            if (f == null || _cat.Leaving) return false;
+            if (f == null || _cat == null || _cat.Leaving) return false;
             RectangleF r = new RectangleF(_cat.X - f.OffsetX, _cat.Y - f.OffsetY, f.Image.Width, f.Image.Height);
             r.Inflate(4f, 4f);
             return r.Contains(x, y);
         }
 
-        /// <summary>Left button down: true if it is on the cat (a click reacts, a drag carries it).</summary>
+        public bool HitTestBox(float x, float y)
+        {
+            if (_box == null || _box.Removing) return false;
+            CatSprites s = Sprites;
+            CharacterFrame f = s != null ? (s.Pose("box_empty", 1) ?? s.Pose("box", 1)) : null;
+            if (f == null) return false;
+            RectangleF r = new RectangleF(_box.X - f.OffsetX, _box.Y - f.OffsetY, f.Image.Width, f.Image.Height);
+            r.Inflate(4f, 4f);
+            return r.Contains(x, y);
+        }
+
+        public bool HitTestAny(float x, float y) { return HitTest(x, y) || HitTestBox(x, y); }
+
+        /// <summary>Right-click: removes cardboard box if clicked on box (popping cat out safely), else sends cat home.</summary>
+        public bool HandleRightClick(float x, float y)
+        {
+            if (_cat != null && _cat.State == StInBox && (HitTest(x, y) || HitTestBox(x, y)))
+            {
+                RemoveBox();
+                return true;
+            }
+            if (_cat != null && HitTest(x, y))
+            {
+                SendHome();
+                return true;
+            }
+            if (_box != null && HitTestBox(x, y))
+            {
+                RemoveBox();
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Left button down: true if on the cat or cardboard box (click reacts, drag carries).</summary>
         public bool BeginDrag(float x, float y)
         {
-            if (!HitTest(x, y)) return false;
-            _down = true;
-            _dragging = false;
-            _pressX = x; _pressY = y; _lastX = x;
-            _cat.GrabOffsetX = x - _cat.X;
-            _cat.GrabOffsetY = y - _cat.Y;
-            return true;
+            // When cat is inside the box: click pops the cat out playfully; drag moves the box (popping cat out safely)!
+            if (_cat != null && _cat.State == StInBox && _box != null && !_box.Removing && (HitTest(x, y) || HitTestBox(x, y)))
+            {
+                _downOnBox = true;
+                _draggingBox = false;
+                _pressX = x; _pressY = y; _lastX = x;
+                _box.GrabOffsetX = x - _box.X;
+                _box.GrabOffsetY = y - _box.Y;
+                return true;
+            }
+            if (HitTest(x, y))
+            {
+                _down = true;
+                _dragging = false;
+                _pressX = x; _pressY = y; _lastX = x;
+                _cat.GrabOffsetX = x - _cat.X;
+                _cat.GrabOffsetY = y - _cat.Y;
+                return true;
+            }
+            if (HitTestBox(x, y))
+            {
+                _downOnBox = true;
+                _draggingBox = false;
+                _pressX = x; _pressY = y; _lastX = x;
+                _box.GrabOffsetX = x - _box.X;
+                _box.GrabOffsetY = y - _box.Y;
+                return true;
+            }
+            return false;
         }
 
         public void MoveDrag(float x, float y)
         {
+            if (_downOnBox && _box != null)
+            {
+                if (!_draggingBox && (Math.Abs(x - _pressX) > 6f || Math.Abs(y - _pressY) > 6f))
+                {
+                    _draggingBox = true;
+                    _box.Grabbed = true;
+                    _box.Falling = false;
+                    _box.Window = IntPtr.Zero;
+                    _box.Auto = false; // user touched an auto-box -> promote to persistent movable box!
+                    _box.Removing = false;
+                    _box.Alpha = 1f;
+                    if (_cat != null && _cat.State == StInBox) PopCatOutOfBox(true);
+                }
+                if (_draggingBox)
+                {
+                    _box.X = x - _box.GrabOffsetX;
+                    _box.Y = y - _box.GrabOffsetY;
+                }
+                return;
+            }
             if (!_down || _cat == null) return;
             if (!_dragging && (Math.Abs(x - _pressX) > 6f || Math.Abs(y - _pressY) > 6f))
             {
@@ -652,6 +854,32 @@ namespace BoWeather.Particles
 
         public void EndDrag(float x, float y, WindowManager winMgr)
         {
+            if (_downOnBox && _box != null)
+            {
+                MoveDrag(x, y);
+                if (_draggingBox)
+                {
+                    _box.Grabbed = false;
+                    _box.Falling = true;
+                    _box.Vy = 0f;
+                    _box.PrevY = _box.Y;
+                    if (_cat != null) _cat.BoxCooldown = Math.Min(_cat.BoxCooldown, 45);
+                }
+                else if (_cat != null && _cat.State == StInBox)
+                {
+                    // Click while peeking inside box: playful startled leap out!
+                    PopCatOutOfBox(true);
+                    if (_box.Auto) _box.Removing = true;
+                }
+                else
+                {
+                    // Click empty box: cute little bounce nudge to invite the cat!
+                    _box.LandSquash = 0.65f;
+                    if (_cat != null) _cat.BoxCooldown = 0;
+                }
+                _downOnBox = _draggingBox = false;
+                return;
+            }
             if (!_down || _cat == null) { _down = false; return; }
             MoveDrag(x, y);
             if (_dragging)
@@ -666,14 +894,30 @@ namespace BoWeather.Particles
 
         public void CancelDrag()
         {
+            if (_box != null && _draggingBox) { _box.Grabbed = false; _box.Falling = true; _box.Vy = 0f; _box.PrevY = _box.Y; }
+            _downOnBox = _draggingBox = false;
             if (_cat != null && _dragging) { _cat.State = StFalling; _cat.Vy = 0f; _cat.PrevY = _cat.Y; }
             _down = _dragging = false;
         }
 
-        /// <summary>Carried onto another monitor: the other monitor's manager takes the cat and the drag.</summary>
+        /// <summary>Carried onto another monitor: transfers either the dragged cat or the dragged cardboard box.</summary>
         public bool TransferDragTo(CatManager dst, float dstX, float dstY)
         {
-            if (dst == null || dst == this || _cat == null || !_dragging || dst._cat != null) return false;
+            if (dst == null || dst == this) return false;
+            if (_box != null && _draggingBox && dst._box == null)
+            {
+                CatBox b = _box;
+                _box = null;
+                _downOnBox = _draggingBox = false;
+                b.X = dstX - b.GrabOffsetX;
+                b.Y = dstY - b.GrabOffsetY;
+                b.Window = IntPtr.Zero;
+                dst._box = b;
+                dst._downOnBox = dst._draggingBox = true;
+                dst._pressX = dstX; dst._pressY = dstY; dst._lastX = dstX;
+                return true;
+            }
+            if (_cat == null || !_dragging || dst._cat != null) return false;
             Cat c = _cat;
             ClearTargets(c);
             _cat = null;
@@ -688,7 +932,7 @@ namespace BoWeather.Particles
             return true;
         }
 
-        public bool HasTransferableDrag { get { return _cat != null && _dragging; } }
+        public bool HasTransferableDrag { get { return (_cat != null && _dragging) || (_box != null && _draggingBox); } }
 
         /// <summary>A click: a little reaction (asleep: wakes up with a start).</summary>
         private void React()
@@ -851,7 +1095,40 @@ namespace BoWeather.Particles
 
         private void ChooseNext(Cat c, WindowManager winMgr, float minX, float maxX)
         {
+            CatSprites s = Sprites;
             int r = _rand.Next(0, 100);
+
+            // 1. Automatic cozy cardboard box near the screen edges (when no box is out yet)
+            if (_box == null && TotalBoxes == 0 && c.Window == IntPtr.Zero && c.BoxCooldown <= 0 &&
+                s != null && s.Has("box") && (c.X < 280f || c.X > _screenW - 280f) && _rand.Next(0, 100) < 22)
+            {
+                if (AddBox(true, c.X))
+                {
+                    c.X = _box.X;
+                    c.Y = _box.Y;
+                    c.State = StInBox;
+                    c.BoxPhase = s.Has("box_climb") ? 1 : 2;
+                    c.Pose = c.BoxPhase == 1 ? "box_climb" : (s.Has("box_sit") ? "box_sit" : "box");
+                    c.BoxSubTimer = c.BoxPhase == 1 ? 28 : (90 + _rand.Next(0, 70));
+                    c.Timer = 60 * (14 + _rand.Next(0, 12));
+                    c.BoxNapTimer = 140 + _rand.Next(0, 120);
+                    c.LandSquash = 0.65f;
+                    AddFx("heart", c.X, c.Y - 52f);
+                    return;
+                }
+            }
+
+            // 2. Adorable edge-peeking pose (especially when perched on an open window!)
+            int peekChance = (c.Window != IntPtr.Zero) ? 24 : 10;
+            if (s != null && s.Has("peek") && _rand.Next(0, 100) < peekChance)
+            {
+                c.State = StPeek;
+                c.Pose = "peek";
+                c.Timer = 210 + _rand.Next(0, 190);
+                AddFx(_rand.Next(0, 2) == 0 ? "question" : "note", c.X + c.Facing * 14f, c.Y - 40f);
+                return;
+            }
+
             int sleepChance = c.AwakeFrames > 60 * 90 ? 40 : (CurrentEffect == EffectType.Rain ? 26 : 14);
             if (r < sleepChance)
             {
@@ -905,10 +1182,51 @@ namespace BoWeather.Particles
             }
         }
 
+        private static readonly string[] BoxCozyPoses =
+        {
+            "box_sit", "box_happy", "box_peek", "box_tilt", "box_loaf", "box_paw", "box_dive", "box_sleep"
+        };
+
+        private void PickNextBoxPose(Cat c, CatSprites s)
+        {
+            string prev = c.Pose;
+            string pick = "box";
+            for (int tries = 0; tries < 6; tries++)
+            {
+                string cand = BoxCozyPoses[_rand.Next(0, BoxCozyPoses.Length)];
+                if (s != null && s.Has(cand) && (cand != prev || tries == 5)) { pick = cand; break; }
+            }
+            c.Pose = pick;
+            if (pick == "box_sleep")
+            {
+                c.BoxSubTimer = 175 + _rand.Next(0, 110);
+                c.BoxNapTimer = 45;
+            }
+            else if (pick == "box_dive")
+            {
+                c.BoxSubTimer = 85 + _rand.Next(0, 55);
+                AddFx("note", c.X + 16f, c.Y - 58f);
+            }
+            else if (pick == "box_paw")
+            {
+                c.BoxSubTimer = 80 + _rand.Next(0, 50);
+                AddFx("paw", c.X - 18f, c.Y - 56f);
+            }
+            else if (pick == "box_happy" || pick == "box_tilt")
+            {
+                c.BoxSubTimer = 105 + _rand.Next(0, 70);
+                AddFx("heart", c.X + 14f, c.Y - 58f);
+            }
+            else
+            {
+                c.BoxSubTimer = 95 + _rand.Next(0, 75);
+            }
+        }
+
         private void UpdateLookAtCursor(Cat c, int mouseX, int mouseY)
         {
             if (c == null || c.Leaving || c.Entering) return;
-            if (c.State == StHeld || c.State == StFalling || c.State == StSleep || c.State == StReact || c.State == StJumpPrep || c.State == StJump || c.State == StJumpLand || c.State == StSocial || c.State == StFollowChar)
+            if (c.State == StHeld || c.State == StFalling || c.State == StSleep || c.State == StReact || c.State == StJumpPrep || c.State == StJump || c.State == StJumpLand || c.State == StSocial || c.State == StFollowChar || c.State == StSeekBox || c.State == StInBox || c.State == StPeek)
             {
                 c.LookingAtCursor = false;
                 return;
@@ -968,7 +1286,25 @@ namespace BoWeather.Particles
             if (c.ActionCooldown > 0) c.ActionCooldown--;
             if (c.FollowCooldown > 0) c.FollowCooldown--;
             if (c.GreetCharCooldown > 0) c.GreetCharCooldown--;
-            if (c.State == StSocial) return;
+            if (c.BoxCooldown > 0) c.BoxCooldown--;
+            if (c.State == StSocial || c.State == StInBox || c.State == StSeekBox) return;
+
+            // Drawn to a placed cardboard box on the same surface!
+            if (_box != null && !_box.Falling && !_box.Grabbed && !_box.Removing && _box.Window == c.Window &&
+                c.BoxCooldown <= 0 && s.Has("box") && (c.State == StWalk || c.State == StSit))
+            {
+                float bdist = Math.Abs(_box.X - c.X);
+                if (bdist <= 520f && (_rand.Next(0, 100) < 4 || bdist < 42f))
+                {
+                    ClearTargets(c);
+                    c.State = StSeekBox;
+                    c.Pose = "walk";
+                    c.TargetX = _box.X;
+                    c.Facing = _box.X >= c.X ? 1 : -1;
+                    c.Timer = Math.Max(220, (int)(bdist / 1.25f) + 90);
+                    return;
+                }
+            }
 
             // Rain shelter check runs EVEN while sleeping/grooming so moving a bus stop immediately wakes the cat
             if (CurrentEffect == EffectType.Rain && Rain != null)
@@ -1265,11 +1601,79 @@ namespace BoWeather.Particles
             return false;
         }
 
+        private void UpdateBox(WindowManager winMgr, int screenW)
+        {
+            CatBox b = _box;
+            if (b == null) return;
+            if (b.LandSquash > 0.005f) b.LandSquash *= 0.80f;
+            else b.LandSquash = 0f;
+
+            if (b.Removing)
+            {
+                b.Alpha -= 0.035f;
+                if (b.Alpha <= 0f) DestroyBoxImmediate();
+                return;
+            }
+            if (b.Alpha < 1f) b.Alpha = Math.Min(1f, b.Alpha + 0.05f);
+            if (b.Grabbed) return;
+
+            if (b.Falling)
+            {
+                b.PrevY = b.Y;
+                b.Vy = Math.Min(16f, b.Vy + 0.8f);
+                b.Y += b.Vy;
+                IntPtr hit;
+                int top;
+                float offX;
+                bool landed = false;
+                if (winMgr != null && winMgr.CheckLedgeCollision(b.X, b.Y, b.PrevY, out hit, out top, out offX) && b.PrevY <= top)
+                {
+                    b.Window = hit; b.WinOffsetX = offX; b.Y = top; landed = true;
+                }
+                else if (b.Y >= _floorY)
+                {
+                    b.Y = _floorY; b.Window = IntPtr.Zero; landed = true;
+                }
+                if (landed)
+                {
+                    b.Vy = 0f;
+                    b.Falling = false;
+                    b.LandSquash = 0.85f;
+                }
+                return;
+            }
+
+            if (b.Window != IntPtr.Zero)
+            {
+                Rectangle wb;
+                bool moved;
+                if (winMgr != null && winMgr.TryGetWindowCurrentBounds(b.Window, out wb, out moved))
+                {
+                    b.X = wb.Left + b.WinOffsetX;
+                    b.Y = wb.Top;
+                }
+                else
+                {
+                    if (_cat != null && _cat.State == StInBox) PopCatOutOfBox(false);
+                    b.Window = IntPtr.Zero;
+                    b.Falling = true;
+                    b.PrevY = b.Y;
+                    b.Vy = 0f;
+                }
+            }
+            else
+            {
+                b.Y = _floorY;
+                b.X = Math.Max(52f, Math.Min(Math.Max(52, screenW - 52), b.X));
+            }
+        }
+
         public void Update(WindowManager winMgr, int screenW, int screenH, int floorY, int mouseX = -9999, int mouseY = -9999)
         {
             _screenW = screenW; _screenH = screenH; _floorY = floorY;
             _tick += 1f;
             UpdateFx();
+            UpdateBox(winMgr, screenW);
             Cat c = _cat;
             if (c == null) return;
             CatSprites s = Sprites;
@@ -1776,6 +2180,152 @@ namespace BoWeather.Particles
                     }
                     break;
                 }
+                case StSeekBox:
+                {
+                    if (_box == null || _box.Falling || _box.Grabbed || _box.Removing || _box.Window != c.Window || c.Timer <= 0)
+                    {
+                        c.State = StSit;
+                        c.Pose = "idle_1";
+                        c.Timer = 100;
+                        break;
+                    }
+                    float bdx = _box.X - c.X;
+                    float stopDist = s.Has("box_sniff") ? 46f : 16f;
+                    if (Math.Abs(bdx) <= stopDist)
+                    {
+                        c.Facing = bdx >= 0f ? 1 : -1;
+                        c.X = _box.X;
+                        c.Y = _box.Y;
+                        c.WinOffsetX = _box.WinOffsetX;
+                        c.State = StInBox;
+                        c.Timer = 60 * (15 + _rand.Next(0, 12));
+                        c.BoxNapTimer = 140 + _rand.Next(0, 120);
+                        if (s.Has("box_sniff"))
+                        {
+                            c.BoxPhase = 0;
+                            c.Pose = "box_sniff";
+                            c.BoxSubTimer = 46;
+                            AddFx("question", _box.X - c.Facing * 28f, c.Y - 62f);
+                        }
+                        else if (s.Has("box_climb"))
+                        {
+                            c.BoxPhase = 1;
+                            c.Pose = "box_climb";
+                            c.BoxSubTimer = 30;
+                            c.LandSquash = 0.55f;
+                        }
+                        else
+                        {
+                            c.BoxPhase = 2;
+                            c.Pose = s.Has("box_sit") ? "box_sit" : "box";
+                            c.BoxSubTimer = 100;
+                            c.LandSquash = 0.72f;
+                            AddFx("heart", c.X, c.Y - 54f);
+                        }
+                        break;
+                    }
+                    c.Facing = bdx >= 0f ? 1 : -1;
+                    float nx = c.X + c.Facing * 1.25f;
+                    if (nx >= minX && nx <= maxX) AdvanceWalk(c, s, 1.25f);
+                    else { c.State = StSit; c.Pose = "idle_1"; c.Timer = 120; }
+                    break;
+                }
+                case StInBox:
+                {
+                    if (_box == null || _box.Grabbed || _box.Falling || _box.Removing)
+                    {
+                        PopCatOutOfBox(false);
+                        break;
+                    }
+                    c.X = _box.X;
+                    c.Y = _box.Y;
+                    c.Window = _box.Window;
+                    c.WinOffsetX = _box.WinOffsetX;
+
+                    c.BoxSubTimer--;
+                    if (c.BoxPhase == 0)
+                    {
+                        // Sniffing / inspecting the cardboard box before climbing in
+                        c.Pose = s.Has("box_sniff") ? "box_sniff" : "box";
+                        if (c.BoxSubTimer <= 0)
+                        {
+                            if (s.Has("box_climb"))
+                            {
+                                c.BoxPhase = 1;
+                                c.Pose = "box_climb";
+                                c.BoxSubTimer = 30;
+                                c.LandSquash = 0.55f;
+                                _box.LandSquash = 0.65f;
+                            }
+                            else
+                            {
+                                c.BoxPhase = 2;
+                                c.Pose = s.Has("box_sit") ? "box_sit" : "box";
+                                c.BoxSubTimer = 100 + _rand.Next(0, 60);
+                                c.LandSquash = 0.70f;
+                                AddFx("heart", c.X, c.Y - 56f);
+                            }
+                        }
+                    }
+                    else if (c.BoxPhase == 1)
+                    {
+                        // Climbing over the rim (fluffy butt & dangling back leg!)
+                        c.Pose = "box_climb";
+                        if (c.BoxSubTimer <= 0)
+                        {
+                            c.BoxPhase = 2;
+                            c.Pose = s.Has("box_sit") ? "box_sit" : "box";
+                            c.BoxSubTimer = 95 + _rand.Next(0, 75);
+                            c.LandSquash = 0.68f;
+                            _box.LandSquash = 0.55f;
+                            AddFx("heart", c.X + 14f, c.Y - 58f);
+                        }
+                    }
+                    else
+                    {
+                        // Cozy inside the box: respond to nearby cursor with playful paw swat, or cycle expressions!
+                        if (mouseX > -1000 && mouseY > -1000 && c.Pose != "box_sleep" && c.Pose != "box_paw" && s.Has("box_paw"))
+                        {
+                            float mdx = mouseX - c.X, mdy = mouseY - (c.Y - 36f);
+                            if (mdx * mdx + mdy * mdy < 115f * 115f)
+                            {
+                                c.Pose = "box_paw";
+                                c.BoxSubTimer = 65;
+                                AddFx("paw", c.X - 18f, c.Y - 58f);
+                            }
+                        }
+
+                        if (c.Pose == "box_sleep")
+                        {
+                            if (--c.BoxNapTimer <= 0)
+                            {
+                                AddFx("zzz", c.X + 20f, c.Y - 50f);
+                                c.BoxNapTimer = 115;
+                            }
+                        }
+
+                        if (c.BoxSubTimer <= 0)
+                        {
+                            PickNextBoxPose(c, s);
+                        }
+                    }
+
+                    if (c.Timer <= 0 && c.BoxPhase == 2)
+                    {
+                        bool wasAuto = _box.Auto;
+                        int hopDir = c.X < screenW * 0.5f ? 1 : -1;
+                        c.BoxCooldown = 620 + _rand.Next(0, 320);
+                        StartJump(c, hopDir * 2.3f, -7.2f, null, 0, IntPtr.Zero);
+                        if (wasAuto && _box != null) _box.Removing = true;
+                    }
+                    break;
+                }
+                case StPeek:
+                {
+                    c.Pose = "peek";
+                    if (c.Timer <= 0) ChooseNext(c, winMgr, minX, maxX);
+                    break;
+                }
             }
         }
 
@@ -1807,7 +2357,52 @@ namespace BoWeather.Particles
 
         public void Draw(Graphics g)
         {
+            CatSprites s = Sprites;
             Cat c = _cat;
+
+            // 1. Draw empty cardboard box when placed and the cat is NOT currently inside it (StInBox draws box.png directly!)
+            if (_box != null && s != null && _box.Alpha > 0.01f && !(c != null && c.State == StInBox))
+            {
+                CharacterFrame bf = s.Pose("box_empty", 1) ?? s.Pose("box", 1);
+                if (bf != null)
+                {
+                    GraphicsState bst = g.Save();
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    float ba = Math.Max(0f, Math.Min(1f, _box.Alpha));
+                    if (!_box.Grabbed && !_box.Falling)
+                    {
+                        float sw = bf.Image.Width * 0.78f;
+                        int shA = (int)(65f * ba);
+                        if (shA > 4)
+                        {
+                            using (SolidBrush sb = new SolidBrush(Color.FromArgb(shA, 8, 10, 18)))
+                            {
+                                g.FillEllipse(sb, _box.X - sw / 2f, _box.Y - 3f, sw, 6f);
+                            }
+                        }
+                    }
+                    float bsx = 1f + 0.09f * _box.LandSquash;
+                    float bsy = 1f - 0.08f * _box.LandSquash;
+                    g.TranslateTransform(_box.X, _box.Y);
+                    g.ScaleTransform(bsx, bsy);
+                    RectangleF bdest = new RectangleF(-bf.OffsetX, -bf.OffsetY, bf.Image.Width, bf.Image.Height);
+                    if (ba >= 0.99f) g.DrawImage(bf.Image, bdest);
+                    else
+                    {
+                        using (ImageAttributes ia = new ImageAttributes())
+                        {
+                            ColorMatrix cm = new ColorMatrix();
+                            cm.Matrix33 = ba;
+                            ia.SetColorMatrix(cm);
+                            PointF[] pts = { new PointF(bdest.Left, bdest.Top), new PointF(bdest.Right, bdest.Top), new PointF(bdest.Left, bdest.Bottom) };
+                            g.DrawImage(bf.Image, pts, new RectangleF(0f, 0f, bf.Image.Width, bf.Image.Height), GraphicsUnit.Pixel, ia);
+                        }
+                    }
+                    g.Restore(bst);
+                }
+            }
+
             CharacterFrame f = CurrentFrame;
             if (c != null && f != null && c.Alpha > 0.01f)
             {
@@ -1827,6 +2422,7 @@ namespace BoWeather.Particles
                 // Soft shadow on the ground (shrinks & fades dynamically while jumping or leaping for nekojarashi!)
                 if (c.State != StHeld && c.State != StFalling)
                 {
+                    float shadowX = (c.State == StInBox && c.Pose == "box_sniff") ? (c.X - c.Facing * 38.5f) : c.X;
                     float shadowY = (c.State == StJump) ? c.JumpGroundY : c.Y;
                     float airH = (c.State == StJump) ? Math.Max(0f, c.JumpGroundY - c.Y) : playAirH;
                     float heightFactor = Math.Max(0.28f, 1f - airH / 180f);
@@ -1836,7 +2432,7 @@ namespace BoWeather.Particles
                     {
                         using (SolidBrush sb = new SolidBrush(Color.FromArgb(shadowA, 8, 10, 18)))
                         {
-                            g.FillEllipse(sb, c.X - sw / 2f, shadowY - 3f, sw, 6f * heightFactor);
+                            g.FillEllipse(sb, shadowX - sw / 2f, shadowY - 3f, sw, 6f * heightFactor);
                         }
                     }
                 }
@@ -1861,6 +2457,30 @@ namespace BoWeather.Particles
                     float petPress = pf == 2 ? 1f : ((pf == 1 || pf == 3) ? 0.45f : 0f);
                     sy = 1f - petPress * 0.032f;
                     sx = 1f + petPress * 0.022f;
+                }
+                else if (c.State == StInBox)
+                {
+                    if (c.Pose == "box_climb" || c.Pose == "box_dive")
+                    {
+                        // Playful fluffy butt & tail wiggle while climbing in or diving head-first!
+                        float wig = (float)Math.Sin(_tick * 0.34f);
+                        sx = 1f + wig * 0.025f;
+                        sy = 1f - wig * 0.020f;
+                        bodyTilt = wig * 2.2f;
+                    }
+                    else if (c.Pose == "box_sleep")
+                    {
+                        sy = 1f + (float)Math.Sin(_tick * 0.05f) * 0.022f;
+                    }
+                    else
+                    {
+                        sy = 1f + (float)Math.Sin(_tick * 0.06f) * 0.018f;
+                    }
+                }
+                else if (c.State == StPeek)
+                {
+                    // Curious subtle bob while peeking over the window/taskbar edge
+                    sy = 1f + (float)Math.Sin(_tick * 0.07f) * 0.026f;
                 }
                 else if (c.State == StGroom && (c.Pose == "groom" || c.Pose == "groom_3" || c.Pose == "groom_4"))
                 {
@@ -1923,7 +2543,13 @@ namespace BoWeather.Particles
                     sy *= 1f - 0.10f * c.LandSquash;
                 }
 
-                g.TranslateTransform(c.X, c.Y - playAirH);
+                // Align box_sniff so the cardboard box inside the sprite stays locked cleanly on top of _box.X
+                float drawX = c.X;
+                if (c.State == StInBox && c.Pose == "box_sniff")
+                {
+                    drawX = c.X - c.Facing * 38.5f;
+                }
+                g.TranslateTransform(drawX, c.Y - playAirH);
                 if (c.State == StHeld || c.State == StFalling)
                 {
                     // Pivot at the scruff
@@ -1959,7 +2585,6 @@ namespace BoWeather.Particles
                 g.Restore(st);
             }
 
-            CatSprites s = Sprites;
             if (s == null) return;
             foreach (CatFx fx in _fx)
             {
